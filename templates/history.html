@@ -1,112 +1,92 @@
 {% extends "base.html" %}
-{% block title %}Prediction History{% endblock %}
+{% block title %}Sentinel SOC // Alert Triage Queue{% endblock %}
 
 {% block content %}
-<div class="history-container">
-    <h2 class="heading">Prediction History</h2>
-
-    {% if past_data %}
-        {% for entry in past_data %}
-            <div class="history-card {{ 'threat' if entry.prediction == 1 else 'safe' }}">
-                <h3>Prediction: 
-                    {% if entry.prediction == 1 %}
-                        Threat Detected
-                    {% else %}
-                        Safe
-                    {% endif %}
-                </h3>
-                <p><strong>Confidence:</strong> {{ (entry.confidence * 100)|round(2) }}%</p>
-
-                {% if entry.warning %}
-                    <p class="warning"><strong>Warning:</strong> {{ entry.warning }}</p>
-                {% endif %}
-
-                {% if entry.issues %}
-                    <p><strong>Issues:</strong></p>
-                    <ul>
-                        {% for issue in entry.issues %}
-                            <li>{{ issue }}</li>
-                        {% endfor %}
-                    </ul>
-                {% endif %}
-
-                {% if entry.input %}
-                    <p><strong>Input Data:</strong></p>
-                    <ul>
-                        {% for key, value in entry.input.items() %}
-                            <li>{{ key.replace('_', ' ').title() }}: {{ value }}</li>
-                        {% endfor %}
-                    </ul>
-                {% endif %}
-            </div>
-        {% endfor %}
-    {% else %}
-        <p class="no-history">No prediction history available yet.</p>
-    {% endif %}
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Alert Triage Queue</h1>
+        <p class="page-subtitle">Persistent SQLite log of inspected flows ({{ total_alerts }} matching records). Update analyst disposition inline.</p>
+    </div>
 </div>
-{% endblock %}
 
-{% block styles %}
-<style>
-.history-container {
-    max-width: 800px;
-    margin: 2rem auto;
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-}
+<section class="panel" style="margin-bottom: 16px;">
+    <div class="panel-body">
+        <form method="get" action="{{ url_for('history') }}" class="filter-bar">
+            <input type="text" name="q" value="{{ filters.q }}" placeholder="Search service, protocol, flag, summary..." class="field-control" style="min-width: 240px;" />
+            <select name="severity" class="field-control" aria-label="Filter by severity">
+                <option value="ALL" {{ 'selected' if filters.severity == 'ALL' else '' }}>All Severities</option>
+                {% for sev in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] %}
+                <option value="{{ sev }}" {{ 'selected' if filters.severity == sev else '' }}>{{ sev }}</option>
+                {% endfor %}
+            </select>
+            <select name="category" class="field-control" aria-label="Filter by category">
+                <option value="ALL" {{ 'selected' if filters.category == 'ALL' else '' }}>All Categories</option>
+                {% for cat in ['DoS', 'Probe', 'R2L', 'U2R', 'Anomaly', 'Normal'] %}
+                <option value="{{ cat }}" {{ 'selected' if filters.category == cat else '' }}>{{ cat }}</option>
+                {% endfor %}
+            </select>
+            <select name="status" class="field-control" aria-label="Filter by status">
+                <option value="ALL" {{ 'selected' if filters.status == 'ALL' else '' }}>All Statuses</option>
+                {% for st in valid_statuses %}
+                <option value="{{ st }}" {{ 'selected' if filters.status == st else '' }}>{{ st.replace('_', ' ')|title }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit" class="btn-primary">Apply Filters</button>
+            <a href="{{ url_for('history') }}" class="btn-secondary">Reset</a>
+        </form>
+    </div>
+</section>
 
-.heading {
-    text-align: center;
-    color: #222;
-    margin-bottom: 1.5rem;
-    font-size: 1.8rem;
-    border-bottom: 2px solid #eee;
-    padding-bottom: 0.5rem;
-}
-
-.history-card {
-    background-color: #f9f9f9;
-    padding: 1.5rem;
-    margin-bottom: 1.5rem;
-    border-radius: 10px;
-    box-shadow: 0 4px 15px rgba(0,0,0,0.08);
-    transition: transform 0.2s;
-}
-
-.history-card:hover {
-    transform: translateY(-3px);
-}
-
-.history-card h3 {
-    margin-top: 0;
-}
-
-.history-card.threat {
-    border-left: 5px solid #dc3545;
-    background-color: #ffe5e5;
-}
-
-.history-card.safe {
-    border-left: 5px solid #28a745;
-    background-color: #e5ffe5;
-}
-
-.warning {
-    color: #b71c1c;
-    font-weight: bold;
-    margin-top: 0.5rem;
-}
-
-ul {
-    list-style-type: disc;
-    margin-left: 20px;
-    padding-left: 0;
-}
-
-.no-history {
-    text-align: center;
-    color: #777;
-    font-style: italic;
-    margin-top: 2rem;
-}
-</style>
+<section class="panel">
+    <div class="table-wrap">
+        {% if alerts %}
+        <table class="soc-table">
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Timestamp (UTC)</th>
+                    <th>Severity</th>
+                    <th>Category</th>
+                    <th>Risk Score</th>
+                    <th>Flow Signature</th>
+                    <th>Triage Status</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for alert in alerts %}
+                <tr data-alert-row="{{ alert.id }}">
+                    <td class="mono">#{{ alert.id }}</td>
+                    <td class="mono">{{ alert.created_at[:19].replace('T', ' ') }}</td>
+                    <td>
+                        <span class="badge badge-{{ alert.severity|lower }}">{{ alert.severity }}</span>
+                    </td>
+                    <td class="mono">{{ alert.attack_category }}</td>
+                    <td class="mono"><strong>{{ "%.2f"|format(alert.risk_score) }}%</strong></td>
+                    <td class="mono">{{ alert.protocol_type }}/{{ alert.service }} [{{ alert.flag }}] · {{ alert.src_bytes|int }}B → {{ alert.dst_bytes|int }}B</td>
+                    <td>
+                        <select class="field-control alert-status-select" data-alert-id="{{ alert.id }}" style="padding: 4px 8px; font-size: 12px;">
+                            {% for st in valid_statuses %}
+                            <option value="{{ st }}" {{ 'selected' if alert.status == st else '' }}>{{ st.replace('_', ' ')|title }}</option>
+                            {% endfor %}
+                        </select>
+                    </td>
+                    <td>
+                        <div style="display: flex; gap: 6px;">
+                            <a href="{{ url_for('explanation', alert_id=alert.id) }}" class="btn-secondary" style="padding: 4px 10px; font-size: 12px;">Explain</a>
+                            <button type="button" class="btn-danger-ghost delete-alert-btn" data-alert-id="{{ alert.id }}">Delete</button>
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div class="verdict-empty">
+            <p>No alerts match the current filter criteria.</p>
+            <a href="{{ url_for('index') }}" class="btn-primary" style="margin-top: 8px;">Inspect a Network Flow</a>
+        </div>
+        {% endif %}
+    </div>
+</section>
 {% endblock %}

@@ -1,113 +1,130 @@
 {% extends "base.html" %}
-{% block title %}Explanation{% endblock %}
+{% block title %}Sentinel SOC // TreeSHAP Explanation{% endblock %}
 
 {% block content %}
-<div class="explanation-container">
-    <h1 class="heading">Threat Explanation</h1>
-
-    <div class="prediction-box {{ 'threat' if prediction == 1 else 'safe' }}">
-        <p><strong>Prediction:</strong> {{ 'Threat Detected' if prediction == 1 else 'Safe Request' }}</p>
-        <p><strong>Confidence:</strong> {{ (confidence * 100)|round(2) }}%</p>
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">TreeSHAP Explainability Report</h1>
+        <p class="page-subtitle">Per-prediction XGBoost TreeSHAP feature contributions, model consensus, and containment playbook.</p>
     </div>
-
-    <div class="explanation-text">
-        <p>{{ explanation }}</p>
+    <div style="display: flex; gap: 8px;">
+        <a href="{{ url_for('history') }}" class="btn-secondary">Back to Triage Queue</a>
+        <a href="{{ url_for('index') }}" class="btn-primary">Inspect New Flow</a>
     </div>
-
-    {% if features %}
-    <div class="issues-box">
-        <h2>Related Features / Issues</h2>
-        <ul>
-            {% for issue in features %}
-                <li>{{ issue }}</li>
-            {% endfor %}
-        </ul>
-    </div>
-    {% endif %}
-
-    <a href="{{ url_for('index') }}" class="back-link">← Go Back</a>
 </div>
-{% endblock %}
 
-{% block styles %}
-<style>
-.explanation-container {
-    max-width: 700px;
-    margin: 2rem auto;
-    padding: 2rem;
-    background-color: #fff;
-    border-radius: 12px;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.1);
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-    line-height: 1.6;
-    color: #333;
-}
+{% if alert %}
+<section class="panel" style="margin-bottom: 16px;">
+    <div class="panel-body">
+        <div class="verdict-banner {{ 'threat' if alert.prediction == 1 else 'safe' }}">
+            <div>
+                <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
+                    <span class="badge badge-{{ alert.severity|lower }}">{{ alert.severity }}</span>
+                    <span class="badge badge-info">{{ alert.attack_category }}</span>
+                    <span class="mono" style="font-size: 12px; color: var(--text-secondary);">Alert #{{ alert.id }} · {{ alert.created_at[:19].replace('T', ' ') }} UTC</span>
+                </div>
+                <div style="font-size: 16px; font-weight: 600;">
+                    {{ 'Malicious Network Flow Detected' if alert.prediction == 1 else 'Normal Network Traffic Baseline' }}
+                </div>
+                <p class="verdict-summary" style="margin: 6px 0 0;">{{ alert.explanation.summary }}</p>
+            </div>
+            <div style="text-align: right;">
+                <div class="kpi-label">Risk Score</div>
+                <div class="risk-score-big" style="color: {{ 'var(--crimson)' if alert.prediction == 1 else 'var(--emerald)' }};">
+                    {{ "%.1f"|format(alert.risk_score) }}%
+                </div>
+                <div class="mono" style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+                    Latency {{ alert.latency_ms }} ms
+                </div>
+            </div>
+        </div>
 
-.heading {
-    text-align: center;
-    color: #222;
-    margin-bottom: 1.5rem;
-    font-size: 2rem;
-    border-bottom: 2px solid #eee;
-    padding-bottom: 0.5rem;
-}
+        {% if alert.explanation.model_votes %}
+        <div class="section-subhead">Ensemble Member Threat Probabilities</div>
+        <div class="votes-grid">
+            {% for mname, mprob in alert.explanation.model_votes.items() %}
+            <div class="vote-chip">
+                <div class="vote-name">{{ mname.replace('_', ' ') }}</div>
+                <div class="vote-val">{{ "%.2f"|format(mprob) }}%</div>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+</section>
 
-.prediction-box {
-    padding: 1rem;
-    border-radius: 8px;
-    margin-bottom: 1rem;
-    font-weight: 600;
-    text-align: center;
-}
+<div class="analytics-grid">
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">TreeSHAP Feature Impact (Log-Odds)</h2></div>
+        <div class="panel-body">
+            {% if alert.explanation.top_factors %}
+            <div class="chart-box"><canvas id="shapExplainChart"></canvas></div>
+            {% else %}
+            <p class="field-hint">Batch-triaged record; run single-flow inspection on this flow for full TreeSHAP breakdown.</p>
+            {% endif %}
+        </div>
+    </section>
 
-.prediction-box.threat {
-    background-color: #ffe5e5;
-    color: #b71c1c;
-    border-left: 5px solid #dc3545;
-}
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">IOC Signals &amp; SOC Playbook</h2></div>
+        <div class="panel-body">
+            <div class="section-subhead" style="margin-top: 0;">Observed Security Indicators</div>
+            <ul class="bullet-list">
+                {% for ioc in alert.explanation.ioc_findings %}
+                <li>{{ ioc }}</li>
+                {% endfor %}
+            </ul>
 
-.prediction-box.safe {
-    background-color: #e5ffe5;
-    color: #1b5e20;
-    border-left: 5px solid #28a745;
-}
+            <div class="section-subhead">Recommended Containment Actions</div>
+            <ul class="bullet-list">
+                {% for step in alert.explanation.mitigation %}
+                <li>{{ step }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </section>
+</div>
 
-.explanation-text {
-    margin-bottom: 1.5rem;
-    padding: 1rem;
-    background-color: #f9f9f9;
-    border-left: 4px solid #007BFF;
-    border-radius: 6px;
-    font-size: 1rem;
-}
+<section class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Captured Flow Features (41 NSL-KDD Fields)</h2>
+    </div>
+    <div class="table-wrap">
+        <table class="soc-table">
+            <thead>
+                <tr>
+                    <th>Feature</th>
+                    <th>Value</th>
+                    <th>Feature</th>
+                    <th>Value</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% set items = alert.input.items()|list %}
+                {% for i in range(0, items|length, 2) %}
+                <tr>
+                    <td class="mono" style="color: var(--text-secondary);">{{ items[i][0] }}</td>
+                    <td class="mono">{{ items[i][1] }}</td>
+                    {% if i + 1 < items|length %}
+                    <td class="mono" style="color: var(--text-secondary);">{{ items[i + 1][0] }}</td>
+                    <td class="mono">{{ items[i + 1][1] }}</td>
+                    {% else %}
+                    <td></td><td></td>
+                    {% endif %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
 
-.issues-box h2 {
-    margin-bottom: 0.5rem;
-    color: #007BFF;
-}
-
-.issues-box ul {
-    list-style-type: disc;
-    padding-left: 1.5rem;
-}
-
-.issues-box li {
-    margin-bottom: 0.5rem;
-}
-
-.back-link {
-    display: inline-block;
-    margin-top: 1.5rem;
-    padding: 0.5rem 1rem;
-    text-decoration: none;
-    background-color: #007BFF;
-    color: #fff;
-    border-radius: 6px;
-    transition: background 0.3s ease;
-}
-
-.back-link:hover {
-    background-color: #0056b3;
-}
-</style>
+<script type="application/json" id="explainData">{{ alert.explanation.top_factors|default([])|tojson }}</script>
+{% else %}
+<section class="panel">
+    <div class="verdict-empty">
+        <p>No inspection report recorded yet.</p>
+        <a href="{{ url_for('index') }}" class="btn-primary" style="margin-top: 8px;">Run First Inspection</a>
+    </div>
+</section>
+{% endif %}
 {% endblock %}

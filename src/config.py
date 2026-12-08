@@ -1,0 +1,62 @@
+"""Centralized configuration loaded from environment variables."""
+from __future__ import annotations
+
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Load simple KEY=VALUE pairs from .env without requiring python-dotenv."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+
+def _resolve_path(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else (BASE_DIR / path)
+
+
+@dataclass(frozen=True)
+class Settings:
+    base_dir: Path = BASE_DIR
+    data_dir: Path = _resolve_path(os.environ.get("DATA_DIR", "data"))
+    model_dir: Path = _resolve_path(os.environ.get("MODEL_DIR", "models"))
+    db_path: Path = _resolve_path(os.environ.get("DB_PATH", "data/soc_alerts.db"))
+    secret_key: str = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+    debug: bool = os.environ.get("FLASK_DEBUG", "false").lower() in {"1", "true", "yes"}
+    host: str = os.environ.get("APP_HOST", "127.0.0.1")
+    port: int = int(os.environ.get("APP_PORT", "5000"))
+    max_upload_bytes: int = int(os.environ.get("MAX_UPLOAD_MB", "16")) * 1024 * 1024
+    rate_limit_per_min: int = int(os.environ.get("RATE_LIMIT_PER_MIN", "120"))
+    log_level: str = os.environ.get("LOG_LEVEL", "INFO").upper()
+
+    @property
+    def model_bundle_path(self) -> Path:
+        return self.model_dir / "threat_detector_bundle.joblib"
+
+    @property
+    def legacy_model_path(self) -> Path:
+        return self.model_dir / "threat_detector_rf.pkl"
+
+    @property
+    def metadata_path(self) -> Path:
+        return self.model_dir / "model_metadata.json"
+
+
+settings = Settings()

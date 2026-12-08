@@ -1,102 +1,101 @@
 {% extends "base.html" %}
+{% block title %}Sentinel SOC // Telemetry &amp; Benchmarks{% endblock %}
 
 {% block content %}
-<div class="analytics-container">
-    <h2 class="heading">Threat Analytics</h2>
-    <div class="chart-wrapper">
-        <canvas id="analyticsChart"></canvas>
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Threat Telemetry &amp; Model Benchmarks</h1>
+        <p class="page-subtitle">Live SQLite alert distributions alongside validation and official hold-out NSL-KDD test benchmarks.</p>
     </div>
 </div>
-{% endblock %}
 
-{% block styles %}
-<style>
-.analytics-container {
-    max-width: 900px;
-    margin: 2rem auto;
-    padding: 1rem;
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-}
+<section class="kpi-strip">
+    <div class="kpi-card">
+        <div class="kpi-label">Ensemble Val Accuracy</div>
+        <div class="kpi-value ok">{{ (meta.validation_benchmarks.ensemble.accuracy * 100)|round(2) if meta.validation_benchmarks else '—' }}%</div>
+        <div class="kpi-meta">{{ meta.val_rows|default(0) }} stratified flows</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Ensemble Val ROC-AUC</div>
+        <div class="kpi-value accent">{{ meta.validation_benchmarks.ensemble.roc_auc if meta.validation_benchmarks else '—' }}</div>
+        <div class="kpi-meta">PR-AUC {{ meta.validation_benchmarks.ensemble.pr_auc if meta.validation_benchmarks else '—' }}</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Hold-Out KDDTest+ AUC</div>
+        <div class="kpi-value accent">{{ meta.test_benchmarks.ensemble.roc_auc if meta.test_benchmarks and meta.test_benchmarks.ensemble else '—' }}</div>
+        <div class="kpi-meta">{{ meta.test_rows|default(0) }} unseen-attack flows</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Category Macro-F1</div>
+        <div class="kpi-value">{{ meta.category_macro_f1|default('—') }}</div>
+        <div class="kpi-meta">Normal / DoS / Probe / R2L / U2R</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Logged Events</div>
+        <div class="kpi-value">{{ summary.total_events }}</div>
+        <div class="kpi-meta">{{ summary.open_threats }} open alerts</div>
+    </div>
+</section>
 
-.heading {
-    text-align: center;
-    font-size: 1.8rem;
-    margin-bottom: 2rem;
-    color: #222;
-    border-bottom: 2px solid #eee;
-    padding-bottom: 0.5rem;
-}
+<div class="analytics-grid">
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Recent Risk Score Timeline</h2></div>
+        <div class="panel-body">
+            <div class="chart-box"><canvas id="timelineChart"></canvas></div>
+        </div>
+    </section>
 
-.chart-wrapper {
-    position: relative;
-    width: 100%;
-    min-height: 400px;
-    background-color: #fff;
-    padding: 1rem;
-    border-radius: 12px;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.1);
-}
-</style>
-{% endblock %}
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Attack Category Distribution</h2></div>
+        <div class="panel-body">
+            <div class="chart-box"><canvas id="categoryChart"></canvas></div>
+        </div>
+    </section>
 
-{% block scripts %}
-<script>
-const labels = {{ timestamps|default([])|tojson }};
-const dataValues = {{ values|default([])|tojson }};
-const confidences = {{ confidences|default([])|tojson }};
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Model Comparison (Hold-Out KDDTest+ F1 &amp; ROC-AUC)</h2></div>
+        <div class="panel-body">
+            <div class="chart-box"><canvas id="benchmarkChart"></canvas></div>
+        </div>
+    </section>
 
-const ctx = document.getElementById('analyticsChart').getContext('2d');
-new Chart(ctx, {
-    type: 'line',
-    data: {
-        labels: labels,
-        datasets: [
-            {
-                label: 'Values',
-                data: dataValues,
-                borderColor: '#007BFF',
-                backgroundColor: 'rgba(0,123,255,0.1)',
-                fill: true,
-                tension: 0.3,
-                pointRadius: 4
-            },
-            {
-                label: 'Confidence',
-                data: confidences,
-                borderColor: '#dc3545',
-                backgroundColor: 'rgba(220,53,69,0.1)',
-                fill: true,
-                tension: 0.3,
-                pointRadius: 4
-            }
-        ]
-    },
-    options: {
-        responsive: true,
-        plugins: {
-            legend: {
-                position: 'top',
-                labels: { font: { size: 14 } }
-            },
-            tooltip: {
-                mode: 'index',
-                intersect: false
-            }
-        },
-        interaction: {
-            mode: 'nearest',
-            intersect: false
-        },
-        scales: {
-            y: {
-                beginAtZero: true,
-                ticks: { font: { size: 12 } }
-            },
-            x: {
-                ticks: { font: { size: 12 } }
-            }
-        }
-    }
-});
-</script>
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Top Global Feature Importances</h2></div>
+        <div class="panel-body">
+            <div class="chart-box"><canvas id="globalImportanceChart"></canvas></div>
+        </div>
+    </section>
+</div>
+
+{% if meta.validation_benchmarks and meta.validation_benchmarks.ensemble %}
+{% set val_cm = meta.validation_benchmarks.ensemble.confusion_matrix %}
+<section class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Validation Confusion Matrix (Ensemble @ Threshold {{ meta.optimal_threshold }})</h2>
+        <span class="mono" style="font-size: 12px; color: var(--text-secondary);">Dataset: {{ meta.dataset_source }}</span>
+    </div>
+    <div class="panel-body">
+        <div class="cm-grid">
+            <div class="cm-cell">
+                <div class="kpi-label">True Negatives (Safe correctly cleared)</div>
+                <div class="cm-num" style="color: var(--emerald);">{{ val_cm.tn }}</div>
+            </div>
+            <div class="cm-cell">
+                <div class="kpi-label">False Positives (False alarms)</div>
+                <div class="cm-num" style="color: var(--amber);">{{ val_cm.fp }}</div>
+            </div>
+            <div class="cm-cell">
+                <div class="kpi-label">False Negatives (Missed threats)</div>
+                <div class="cm-num" style="color: var(--crimson);">{{ val_cm.fn }}</div>
+            </div>
+            <div class="cm-cell">
+                <div class="kpi-label">True Positives (Threats caught)</div>
+                <div class="cm-num" style="color: var(--accent);">{{ val_cm.tp }}</div>
+            </div>
+        </div>
+    </div>
+</section>
+{% endif %}
+
+<script type="application/json" id="analyticsData">{{ {"summary": summary, "meta": meta}|tojson }}</script>
 {% endblock %}

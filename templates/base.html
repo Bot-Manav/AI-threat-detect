@@ -2,32 +2,68 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <title>{% block title %}Threat Dashboard{% endblock %}</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    {% block styles %}{% endblock %}
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{% block title %}Sentinel SOC // AI Threat Detection{% endblock %}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/soc.css') }}" />
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" defer></script>
+    <script src="{{ url_for('static', filename='js/soc.js') }}" defer></script>
+    {% block head_extra %}{% endblock %}
 </head>
-
 <body>
-    <nav>
-        <ul>
-            <li><a href="{{ url_for('index') }}">Home</a></li>
-            <li><a href="{{ url_for('history') }}">History</a></li>
-            <li><a href="{{ url_for('analytics') }}">Analytics</a></li>
-            <li><a href="{{ url_for('explanation') }}">Explanation</a></li>
-        </ul>
-    </nav>
+    <header class="soc-header">
+        <div class="soc-header-inner">
+            <a href="{{ url_for('index') }}" class="brand">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                        <path d="m9 12 2 2 4-4"/>
+                    </svg>
+                </span>
+                <span>SENTINEL</span>
+                <span class="brand-sub">NSL-KDD // SOC v2</span>
+            </a>
 
-    <div class="container">
-        {% block content %}
-        <!-- Default content -->
-        {% endblock %}
-    </div>
+            <nav class="soc-nav" aria-label="Primary navigation">
+                <a href="{{ url_for('index') }}" class="nav-link {{ 'active' if active_page == 'console' else '' }}">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+                    </svg>
+                    Live Inspector
+                </a>
+                <a href="{{ url_for('history') }}" class="nav-link {{ 'active' if active_page == 'history' else '' }}">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                        <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                    </svg>
+                    Triage Queue
+                </a>
+                <a href="{{ url_for('analytics') }}" class="nav-link {{ 'active' if active_page == 'analytics' else '' }}">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>
+                    </svg>
+                    Telemetry &amp; Benchmarks
+                </a>
+                <a href="{{ url_for('explanation') }}" class="nav-link {{ 'active' if active_page == 'explanation' else '' }}">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>
+                        <path d="M9 1v3"/><path d="M15 1v3"/><path d="M9 20v3"/><path d="M15 20v3"/>
+                    </svg>
+                    TreeSHAP Report
+                </a>
+            </nav>
 
-    <script src="{{ url_for('static', filename='script.js') }}"></script>
+            <div class="header-status" title="Ensemble inference engine status">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span>ENSEMBLE ONLINE</span>
+            </div>
+        </div>
+    </header>
 
-    {% block scripts %}
-    {% endblock %}
+    <main class="soc-main">
+        {% block content %}{% endblock %}
+    </main>
 </body>
 </html>

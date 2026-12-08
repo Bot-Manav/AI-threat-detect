@@ -1,1 +1,37 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local datasets, trained model binaries, and SQLite databases
+data/
 models/*.pkl
+models/*.joblib
+models/*.onnx
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment secrets and logs
+.env
+.env.local
+.env.*.local
+*.log
+
+# IDE and OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
