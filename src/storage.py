@@ -12,8 +12,17 @@ from src.config import settings
 VALID_STATUSES = ("open", "investigating", "resolved", "false_positive")
 
 
+_DEFAULT_DB: Path | None = None
+
+
+def set_default_db(path: Path | None) -> None:
+    """Point every storage helper (incl. website-traffic tables) at one database file."""
+    global _DEFAULT_DB
+    _DEFAULT_DB = path
+
+
 def _connect(db_path: Path | None = None) -> sqlite3.Connection:
-    target = db_path or settings.db_path
+    target = db_path or _DEFAULT_DB or settings.db_path
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=10.0)
     conn.row_factory = sqlite3.Row

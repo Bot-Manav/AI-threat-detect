@@ -13,9 +13,10 @@ __pycache__/
 htmlcov/
 
 # Local datasets, trained model binaries, and SQLite databases
-data/
+data/*
+!data/.gitkeep
+# trained bundles (<25 MB total) ARE committed so the app runs after clone
 models/*.pkl
-models/*.joblib
 models/*.onnx
 *.db
 *.db-wal
@@ -35,3 +36,7 @@ models/*.onnx
 .DS_Store
 Thumbs.db
 *:Zone.Identifier
+
+# Local scratch
+scratch/
+*.zip

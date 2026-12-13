@@ -77,7 +77,7 @@ def _ensemble_proba(models: dict[str, Any], X_tx: np.ndarray) -> np.ndarray:
 def train_and_benchmark() -> dict[str, Any]:
     t0 = time.perf_counter()
     raw_train, raw_test, source = ensure_datasets(settings.data_dir)
-    train_df = add_target_columns(raw_train)
+    train_df = add_target_columns(raw_train).drop_duplicates(subset=NSL_KDD_FEATURES).reset_index(drop=True)
     test_df = add_target_columns(raw_test) if raw_test is not None else None
 
     X_full = train_df[NSL_KDD_FEATURES]

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Sentinel SOC // Attackers &amp; Response{% endblock %}
+
+{% block content %}
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Attackers &amp; Response</h1>
+        <p class="page-subtitle">The SOC cannot change live traffic, so response = block rules your site operators apply. Blocked IPs are published to a key-protected feed your server can poll (see Sites &amp; Setup).</p>
+    </div>
+    <div>
+        <select id="aSite" aria-label="Site"><option value="">All sites</option>{% for s in sites if s.active %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select>
+        <select id="aHours" aria-label="Window"><option value="1">1 h</option><option value="24" selected>24 h</option><option value="168">7 d</option></select>
+    </div>
+</div>
+<div class="error-banner hidden" id="aErr"></div>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Source IPs by activity</h2></div>
+    <div class="table-wrap">
+        <table class="soc-table">
+            <thead><tr><th>IP</th><th>Events</th><th>High/Crit</th><th>Peak risk</th><th>Categories</th><th>Paths hit</th><th>Last seen</th><th>Action</th></tr></thead>
+            <tbody id="atkBody"><tr><td colspan="8" class="muted-cell">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</section>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Active blocklist → ready-to-apply rules</h2></div>
+    <div class="panel-body">
+        <div class="mode-tabs" id="ruleTabs"></div>
+        <pre class="codeblock" id="ruleOut">No IPs blocked.</pre>
+        <button class="btn-secondary" id="copyRules" type="button">Copy</button>
+        <div class="section-subhead">Currently blocked</div>
+        <div id="blockList" class="bar-list"></div>
+    </div>
+</section>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}

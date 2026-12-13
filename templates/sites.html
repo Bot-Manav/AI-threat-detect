@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Sentinel SOC // Sites &amp; Setup{% endblock %}
+
+{% block content %}
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Sites &amp; Setup</h1>
+        <p class="page-subtitle">Register a website, copy its key into nginx/Apache, and traffic starts flowing into the dashboard. Nothing is inserted into the request path, so the site's speed and behaviour are unchanged.</p>
+    </div>
+</div>
+<div class="error-banner hidden" id="sErr"></div>
+
+<div class="traffic-grid">
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">1 · Register a site</h2></div>
+        <div class="panel-body">
+            <form id="siteForm" class="fields-grid" autocomplete="off">
+                <div class="field-group"><label class="field-label" for="sName">Name</label><input class="field-control" id="sName" maxlength="80" placeholder="Main website" required /></div>
+                <div class="field-group"><label class="field-label" for="sDomain">Domain</label><input class="field-control" id="sDomain" maxlength="200" placeholder="xyz.com" required /></div>
+                <div class="form-actions"><button class="btn-primary" type="submit">Create site &amp; key</button></div>
+            </form>
+            <div id="keyBox" class="keybox hidden">
+                <div class="section-subhead">API key (shown once, only a hash is stored)</div>
+                <code id="keyVal" class="mono"></code> <button class="btn-secondary" id="copyKey" type="button">Copy</button>
+            </div>
+        </div>
+    </section>
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Detection engine</h2></div>
+        <div class="panel-body">
+            {% if meta %}
+            <ul class="bullet-list">
+                <li>Model v{{ meta.version }} trained {{ meta.trained_at }} on {{ meta.rows }} requests</li>
+                <li>In-distribution validation: AUC {{ meta.validation_in_distribution.auc }}, recall {{ (meta.validation_in_distribution.recall*100)|round(1) }}%, FPR {{ (meta.validation_in_distribution.fpr*100)|round(2) }}%</li>
+                {% if meta.generalisation %}<li>Never-seen-site ML AUC: {{ meta.generalisation.held_out_csic.ml_stack.auc }} / {{ meta.generalisation.held_out_ecml.ml_stack.auc }} (that gap is why signatures lead and ML thresholds are calibrated per site)</li>{% endif %}
+            </ul>
+            {% else %}<p class="page-subtitle">No trained web model found: running on signatures only. Run <code>python -m src.web.train_web</code>.</p>{% endif %}
+            <div class="section-subhead">Profile</div>
+            <p class="page-subtitle">Set <code>DETECTION_PROFILE</code> in <code>.env</code>: <b>balanced</b> (default), <b>sensitive</b> (catch more, more alerts) or <b>strict</b> (fewer false alarms).</p>
+        </div>
+    </section>
+</div>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Registered sites</h2></div>
+    <div class="table-wrap"><table class="soc-table">
+        <thead><tr><th>Name</th><th>Domain</th><th>Key</th><th>Requests</th><th>Threats</th><th>Last seen</th><th>ML threshold</th><th></th></tr></thead>
+        <tbody id="siteBody"></tbody>
+    </table></div>
+</section>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">2 · Connect your server</h2></div>
+    <div class="panel-body">
+        <div class="mode-tabs"><button class="tab-btn active" data-snip="nginx" type="button">nginx (mirror)</button><button class="tab-btn" data-snip="apache" type="button">Apache (piped log)</button><button class="tab-btn" data-snip="curl" type="button">Any app (HTTP API)</button><button class="tab-btn" data-snip="pull" type="button">Pull blocklist</button></div>
+        <pre class="codeblock" id="snipOut">Create a site first.</pre>
+        <button class="btn-secondary" id="copySnip" type="button">Copy</button>
+        <div class="section-subhead">3 · Verify</div>
+        <p class="page-subtitle">Sends 9 sample requests (7 attacks, 2 harmless look-alikes) through the real pipeline so you can see them under Web Traffic.</p>
+        <select id="testSite" aria-label="Site to test"></select> <button class="btn-primary" id="testBtn" type="button">Send test traffic</button> <span id="testMsg" class="page-subtitle"></span>
+    </div>
+</section>
+<script type="application/json" id="baseUrl">{{ base_url|tojson }}</script>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}

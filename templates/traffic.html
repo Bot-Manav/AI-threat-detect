@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Sentinel SOC // Live Web Traffic{% endblock %}
+
+{% block content %}
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Live Web Traffic</h1>
+        <p class="page-subtitle">Every request mirrored from your sites is scored by signatures + ML in the background. Click a row for evidence, playbook and response actions.</p>
+    </div>
+    <div class="live-pill" id="livePill"><span class="status-dot" aria-hidden="true"></span><span id="liveText">connecting…</span></div>
+</div>
+
+<section class="kpi-strip" id="kpiStrip">
+    <div class="kpi-card"><div class="kpi-label">Requests / min</div><div class="kpi-value accent" id="kRpm">—</div><div class="kpi-meta" id="kReq24">— in 24h</div></div>
+    <div class="kpi-card"><div class="kpi-label">Threats (24h)</div><div class="kpi-value" id="kThreats">—</div><div class="kpi-meta"><span id="kHigh">—</span> high / critical</div></div>
+    <div class="kpi-card"><div class="kpi-label">Open to triage</div><div class="kpi-value warn" id="kOpen">—</div><div class="kpi-meta">awaiting analyst</div></div>
+    <div class="kpi-card"><div class="kpi-label">Attacker IPs (24h)</div><div class="kpi-value" id="kAttackers">—</div><div class="kpi-meta"><span id="kBlocked">—</span> blocked</div></div>
+    <div class="kpi-card"><div class="kpi-label">Pipeline</div><div class="kpi-value ok" id="kQueue">—</div><div class="kpi-meta" id="kPipe">queue / scoring latency</div></div>
+</section>
+
+<div class="filter-bar" role="search">
+    <select id="fSite" aria-label="Site"><option value="">All sites</option>{% for s in sites if s.active %}<option value="{{ s.id }}">{{ s.name }} ({{ s.domain }})</option>{% endfor %}</select>
+    <select id="fSev" aria-label="Minimum severity">
+        <option value="">Any severity</option><option value="LOW">Low+</option><option value="MEDIUM">Medium+</option><option value="HIGH">High+</option><option value="CRITICAL">Critical only</option>
+    </select>
+    <select id="fCat" aria-label="Category"><option value="">All categories</option>{% for c in categories %}<option>{{ c }}</option>{% endfor %}</select>
+    <select id="fStatus" aria-label="Status"><option value="">Any status</option><option value="open">Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option></select>
+    <input id="fQ" type="search" placeholder="Search URL / summary" aria-label="Search" maxlength="100" />
+    <label class="check"><input type="checkbox" id="fThreats" checked /> Threats only</label>
+    <button class="btn-secondary" id="fPause" type="button">Pause</button>
+</div>
+
+<div class="traffic-grid">
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Requests vs. threats (last 60 min)</h2></div>
+        <div class="panel-body"><div class="chart-box"><canvas id="tsChart"></canvas></div></div>
+    </section>
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Top attack categories (24h)</h2></div>
+        <div class="panel-body"><div id="catBars" class="bar-list"></div>
+            <div class="section-subhead">Most targeted paths</div><div id="pathList" class="bar-list"></div></div>
+    </section>
+</div>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Event feed</h2></div>
+    <div class="table-wrap">
+        <table class="soc-table" id="feedTable">
+            <thead><tr><th>Time</th><th>Severity</th><th>Risk</th><th>Category</th><th>Source IP</th><th>Request</th><th>Why</th><th>Status</th></tr></thead>
+            <tbody id="feedBody"><tr><td colspan="8" class="muted-cell">No events yet. Create a site under “Sites &amp; Setup” and point your server at it.</td></tr></tbody>
+        </table>
+    </div>
+    <div class="panel-body"><button class="btn-secondary" id="loadMore" type="button">Load older</button></div>
+</section>
+
+<aside id="detail" class="drawer hidden" aria-label="Event detail"></aside>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}

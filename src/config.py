@@ -45,6 +45,16 @@ class Settings:
     max_upload_bytes: int = int(os.environ.get("MAX_UPLOAD_MB", "16")) * 1024 * 1024
     rate_limit_per_min: int = int(os.environ.get("RATE_LIMIT_PER_MIN", "120"))
     log_level: str = os.environ.get("LOG_LEVEL", "INFO").upper()
+    # --- website traffic monitoring ---
+    detection_profile: str = os.environ.get("DETECTION_PROFILE", "balanced").lower()   # balanced | sensitive | strict
+    ingest_queue_size: int = int(os.environ.get("INGEST_QUEUE_SIZE", "50000"))
+    store_benign_rate: float = float(os.environ.get("STORE_BENIGN_RATE", "0.05"))        # share of clean requests kept for the live feed
+    retention_days: int = int(os.environ.get("RETENTION_DAYS", "30"))
+    dashboard_password: str = os.environ.get("DASHBOARD_PASSWORD", "")                  # empty = no login (default)
+    brute_force_per_min: int = int(os.environ.get("BRUTE_FORCE_PER_MIN", "10"))
+    flood_per_min: int = int(os.environ.get("FLOOD_PER_MIN", "300"))
+    ml_learning_requests: int = int(os.environ.get("ML_LEARNING_REQUESTS", "1000"))     # clean requests before ML may alert on a new site (0 = off)
+    scan_distinct_404: int = int(os.environ.get("SCAN_DISTINCT_404", "20"))
 
     @property
     def model_bundle_path(self) -> Path:

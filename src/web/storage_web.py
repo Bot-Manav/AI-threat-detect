@@ -1,0 +1,301 @@
+"""SQLite persistence for website traffic events, sites, blocklist and analyst feedback."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any
+
+from src.storage import _connect, init_db
+
+EVENT_STATUSES = {"open", "investigating", "resolved", "false_positive"}
+SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+
+
+@contextmanager
+def db():
+    conn = _connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_web_db() -> None:
+    init_db()
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS sites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, domain TEXT NOT NULL,
+            key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, created_at REAL NOT NULL,
+            ml_threshold REAL, baseline_n INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS web_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, site_id INTEGER NOT NULL,
+            client_ip TEXT, method TEXT, host TEXT, path TEXT, url TEXT,
+            risk REAL, severity TEXT, is_threat INTEGER, category TEXT, ml_prob REAL, sig_score REAL,
+            kind TEXT DEFAULT 'request', status_code INTEGER, summary TEXT, owasp TEXT, mitre TEXT,
+            hits_json TEXT, ngrams_json TEXT, request_json TEXT, source TEXT,
+            status TEXT DEFAULT 'open', note TEXT DEFAULT '', feedback TEXT, updated_at REAL);
+        CREATE INDEX IF NOT EXISTS ix_we_ts ON web_events(ts);
+        CREATE INDEX IF NOT EXISTS ix_we_site_ts ON web_events(site_id, ts);
+        CREATE INDEX IF NOT EXISTS ix_we_ip ON web_events(client_ip);
+        CREATE INDEX IF NOT EXISTS ix_we_threat ON web_events(is_threat, ts);
+        CREATE TABLE IF NOT EXISTS web_minutes (
+            site_id INTEGER NOT NULL, minute INTEGER NOT NULL, total INTEGER DEFAULT 0, flagged INTEGER DEFAULT 0,
+            high INTEGER DEFAULT 0, PRIMARY KEY (site_id, minute));
+        CREATE TABLE IF NOT EXISTS blocklist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL, site_id INTEGER, reason TEXT,
+            created_at REAL NOT NULL, expires_at REAL, active INTEGER DEFAULT 1);
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_block ON blocklist(ip, IFNULL(site_id, 0)) WHERE active = 1;
+        """)
+
+
+# ------------------------------------------------------------------ sites ---
+def _hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def create_site(name: str, domain: str) -> tuple[dict[str, Any], str]:
+    key = "sk_" + secrets.token_urlsafe(32)
+    with db() as c:
+        cur = c.execute("INSERT INTO sites(name, domain, key_hash, key_prefix, created_at) VALUES (?,?,?,?,?)",
+                        (name.strip()[:80], domain.strip().lower()[:200], _hash(key), key[:9], time.time()))
+        sid = cur.lastrowid
+    return get_site(sid), key           # the plaintext key is shown once and never stored
+
+
+def get_site(site_id: int) -> dict[str, Any] | None:
+    with db() as c:
+        r = c.execute("SELECT id,name,domain,key_prefix,created_at,ml_threshold,baseline_n,active FROM sites WHERE id=?", (site_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def site_for_key(key: str | None) -> dict[str, Any] | None:
+    if not key:
+        return None
+    h = _hash(key)
+    with db() as c:
+        r = c.execute("SELECT id,name,domain,key_hash,ml_threshold,baseline_n,active FROM sites WHERE key_hash=?", (h,)).fetchone()
+    if r and r["active"] and hmac.compare_digest(r["key_hash"], h):
+        d = dict(r); d.pop("key_hash"); return d
+    return None
+
+
+def list_sites() -> list[dict[str, Any]]:
+    with db() as c:
+        rows = c.execute("""SELECT s.id,s.name,s.domain,s.key_prefix,s.created_at,s.ml_threshold,s.baseline_n,s.active,
+            (SELECT COUNT(*) FROM web_events e WHERE e.site_id=s.id AND e.is_threat=1) AS threats,
+            (SELECT IFNULL(SUM(total),0) FROM web_minutes m WHERE m.site_id=s.id) AS requests,
+            (SELECT MAX(ts) FROM web_events e WHERE e.site_id=s.id) AS last_seen
+            FROM sites s ORDER BY s.id""").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_site_threshold(site_id: int, thr: float, n: int) -> None:
+    with db() as c:
+        c.execute("UPDATE sites SET ml_threshold=?, baseline_n=? WHERE id=?", (thr, n, site_id))
+
+
+def delete_site(site_id: int) -> None:
+    with db() as c:
+        c.execute("UPDATE sites SET active=0 WHERE id=?", (site_id,))
+
+
+# ----------------------------------------------------------------- events ---
+def insert_events(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    with db() as c:
+        c.executemany("""INSERT INTO web_events(ts,site_id,client_ip,method,host,path,url,risk,severity,is_threat,category,
+            ml_prob,sig_score,kind,status_code,summary,owasp,mitre,hits_json,ngrams_json,request_json,source,updated_at)
+            VALUES (:ts,:site_id,:client_ip,:method,:host,:path,:url,:risk,:severity,:is_threat,:category,:ml_prob,:sig_score,
+            :kind,:status_code,:summary,:owasp,:mitre,:hits_json,:ngrams_json,:request_json,:source,:ts)""", rows)
+
+
+def bump_minutes(counts: dict[tuple[int, int], list[int]]) -> None:
+    if not counts:
+        return
+    with db() as c:
+        for (sid, minute), (tot, flg, high) in counts.items():
+            c.execute("""INSERT INTO web_minutes(site_id,minute,total,flagged,high) VALUES (?,?,?,?,?)
+                ON CONFLICT(site_id,minute) DO UPDATE SET total=total+excluded.total, flagged=flagged+excluded.flagged, high=high+excluded.high""",
+                      (sid, minute, tot, flg, high))
+
+
+def _row(r: sqlite3.Row, full: bool = False) -> dict[str, Any]:
+    d = dict(r)
+    for k in ("hits_json", "ngrams_json", "request_json"):
+        if k in d:
+            if full:
+                d[k[:-5]] = json.loads(d[k] or "null")
+            d.pop(k)
+    return d
+
+
+def list_events(site_id: int | None = None, since_id: int = 0, min_severity: str | None = None, category: str | None = None,
+                threats_only: bool = False, status: str | None = None, ip: str | None = None, q: str | None = None,
+                limit: int = 100, before_id: int | None = None) -> list[dict[str, Any]]:
+    where, args = ["1=1"], []
+    if site_id:
+        where.append("site_id=?"); args.append(site_id)
+    if since_id:
+        where.append("id>?"); args.append(since_id)
+    if before_id:
+        where.append("id<?"); args.append(before_id)
+    if threats_only:
+        where.append("is_threat=1")
+    if min_severity in SEV_ORDER:
+        names = [k for k, v in SEV_ORDER.items() if v >= SEV_ORDER[min_severity]]
+        where.append(f"severity IN ({','.join('?' * len(names))})"); args += names
+    if category:
+        where.append("category=?"); args.append(category)
+    if status in EVENT_STATUSES:
+        where.append("status=?"); args.append(status)
+    if ip:
+        where.append("client_ip=?"); args.append(ip)
+    if q:
+        where.append("(url LIKE ? OR summary LIKE ?)"); args += [f"%{q}%"] * 2
+    with db() as c:
+        rows = c.execute(f"SELECT * FROM web_events WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?", (*args, min(limit, 500))).fetchall()
+    return [_row(r) for r in rows]
+
+
+def get_event(event_id: int) -> dict[str, Any] | None:
+    with db() as c:
+        r = c.execute("SELECT * FROM web_events WHERE id=?", (event_id,)).fetchone()
+    return _row(r, full=True) if r else None
+
+
+def update_event(event_id: int, status: str | None = None, note: str | None = None, feedback: str | None = None) -> bool:
+    sets, args = ["updated_at=?"], [time.time()]
+    if status:
+        if status not in EVENT_STATUSES:
+            raise ValueError("invalid status")
+        sets.append("status=?"); args.append(status)
+        if status == "false_positive":
+            sets.append("feedback='fp'")
+    if note is not None:
+        sets.append("note=?"); args.append(note[:2000])
+    if feedback in ("tp", "fp", ""):
+        sets.append("feedback=?"); args.append(feedback or None)
+    with db() as c:
+        cur = c.execute(f"UPDATE web_events SET {', '.join(sets)} WHERE id=?", (*args, event_id))
+    return cur.rowcount > 0
+
+
+def bulk_update_ip(ip: str, status: str) -> int:
+    with db() as c:
+        return c.execute("UPDATE web_events SET status=?, updated_at=? WHERE client_ip=? AND is_threat=1 AND status='open'",
+                         (status, time.time(), ip)).rowcount
+
+
+# --------------------------------------------------------------- overview ---
+def overview(site_id: int | None = None, minutes: int = 60) -> dict[str, Any]:
+    now = time.time()
+    since_min = int(now // 60) - minutes
+    sc, sa = ("AND site_id=?", [site_id]) if site_id else ("", [])
+    with db() as c:
+        mins = c.execute(f"SELECT minute,SUM(total) t,SUM(flagged) f,SUM(high) h FROM web_minutes WHERE minute>=? {sc} GROUP BY minute ORDER BY minute",
+                         (since_min, *sa)).fetchall()
+        day = now - 86400
+        k = c.execute(f"""SELECT COUNT(*) FILTER (WHERE is_threat=1) threats, COUNT(*) FILTER (WHERE severity IN ('HIGH','CRITICAL')) high,
+            COUNT(*) FILTER (WHERE is_threat=1 AND status='open') open_threats, COUNT(DISTINCT CASE WHEN is_threat=1 THEN client_ip END) attackers
+            FROM web_events WHERE ts>=? {sc}""", (day, *sa)).fetchone()
+        reqs24 = c.execute(f"SELECT IFNULL(SUM(total),0) FROM web_minutes WHERE minute>=? {sc}", (int(day // 60), *sa)).fetchone()[0]
+        cats = c.execute(f"SELECT category,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? {sc} GROUP BY category ORDER BY n DESC LIMIT 12", (day, *sa)).fetchall()
+        paths = c.execute(f"SELECT path,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? AND kind='request' {sc} GROUP BY path ORDER BY n DESC LIMIT 8", (day, *sa)).fetchall()
+        sev = c.execute(f"SELECT severity,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? {sc} GROUP BY severity", (day, *sa)).fetchall()
+        blocked = c.execute("SELECT COUNT(*) FROM blocklist WHERE active=1").fetchone()[0]
+    by_min = {r["minute"]: r for r in mins}
+    series = []
+    for m in range(since_min, int(now // 60) + 1):
+        r = by_min.get(m)
+        series.append({"t": m * 60, "total": r["t"] if r else 0, "flagged": r["f"] if r else 0, "high": r["h"] if r else 0})
+    last5 = sum(s["total"] for s in series[-5:]) / 5
+    return {"kpi": {"requests_24h": reqs24, "threats_24h": k["threats"], "high_24h": k["high"], "open_threats": k["open_threats"],
+                    "attackers_24h": k["attackers"], "rpm": round(last5, 1), "blocked_ips": blocked},
+            "series": series, "categories": [dict(r) for r in cats], "top_paths": [dict(r) for r in paths],
+            "severity": {r["severity"]: r["n"] for r in sev}}
+
+
+def attackers(site_id: int | None = None, hours: int = 24, limit: int = 50) -> list[dict[str, Any]]:
+    sc, sa = ("AND site_id=?", [site_id]) if site_id else ("", [])
+    with db() as c:
+        rows = c.execute(f"""SELECT client_ip ip, COUNT(*) events, MAX(risk) max_risk, MIN(ts) first_seen, MAX(ts) last_seen,
+            GROUP_CONCAT(DISTINCT category) cats, SUM(severity IN ('HIGH','CRITICAL')) high,
+            SUM(status='open') open_n, COUNT(DISTINCT path) paths
+            FROM web_events WHERE is_threat=1 AND client_ip IS NOT NULL AND ts>=? {sc}
+            GROUP BY client_ip ORDER BY high DESC, events DESC LIMIT ?""", (time.time() - hours * 3600, *sa, limit)).fetchall()
+        blocked = {r["ip"] for r in c.execute("SELECT ip FROM blocklist WHERE active=1 AND (expires_at IS NULL OR expires_at>?)", (time.time(),))}
+    out = []
+    for r in rows:
+        d = dict(r); d["blocked"] = d["ip"] in blocked; d["cats"] = (d["cats"] or "").split(","); out.append(d)
+    return out
+
+
+# -------------------------------------------------------------- blocklist ---
+class BlockError(ValueError):
+    pass
+
+
+def validate_blockable(ip: str) -> str:
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError as exc:
+        raise BlockError("Not a valid IP address") from exc
+    if addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+        raise BlockError("Refusing to block a private/loopback/reserved address (likely your own proxy or office). "
+                         "If this is a proxy, fix client-IP forwarding (X-Real-IP / X-Forwarded-For) instead.")
+    return str(addr)
+
+
+def add_block(ip: str, reason: str, site_id: int | None = None, hours: int | None = 24) -> dict[str, Any]:
+    ip = validate_blockable(ip)
+    exp = time.time() + hours * 3600 if hours else None
+    with db() as c:
+        c.execute("UPDATE blocklist SET active=0 WHERE ip=? AND IFNULL(site_id,0)=? AND active=1 AND expires_at IS NOT NULL AND expires_at<?",
+                  (ip, site_id or 0, time.time()))
+        try:
+            c.execute("INSERT INTO blocklist(ip,site_id,reason,created_at,expires_at) VALUES (?,?,?,?,?)",
+                      (ip, site_id, reason[:300], time.time(), exp))
+        except sqlite3.IntegrityError:
+            c.execute("UPDATE blocklist SET reason=?, expires_at=? WHERE ip=? AND IFNULL(site_id,0)=? AND active=1",
+                      (reason[:300], exp, ip, site_id or 0))
+    return {"ip": ip, "expires_at": exp}
+
+
+def remove_block(ip: str) -> int:
+    with db() as c:
+        return c.execute("UPDATE blocklist SET active=0 WHERE ip=? AND active=1", (ip,)).rowcount
+
+
+def list_blocks(site_id: int | None = None) -> list[dict[str, Any]]:
+    with db() as c:
+        rows = c.execute("""SELECT * FROM blocklist WHERE active=1 AND (expires_at IS NULL OR expires_at>?)
+            AND (site_id IS NULL OR site_id=? OR ?=0) ORDER BY created_at DESC""", (time.time(), site_id or 0, 0 if site_id else 1)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ------------------------------------------------------------------ misc ---
+def feedback_rows(limit: int = 20000) -> list[dict[str, Any]]:
+    with db() as c:
+        rows = c.execute("SELECT id,category,feedback,request_json,status FROM web_events WHERE feedback IN ('tp','fp') ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def purge(retention_days: int) -> int:
+    cutoff = time.time() - retention_days * 86400
+    with db() as c:
+        n = c.execute("DELETE FROM web_events WHERE ts<? AND status IN ('open','resolved','false_positive') AND (feedback IS NULL)", (cutoff,)).rowcount
+        c.execute("DELETE FROM web_minutes WHERE minute<?", (int(cutoff // 60),))
+        c.execute("UPDATE blocklist SET active=0 WHERE active=1 AND expires_at IS NOT NULL AND expires_at<?", (time.time(),))
+    return n

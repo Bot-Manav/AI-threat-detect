@@ -114,6 +114,10 @@ def create_app(
 
     target_db = db_path or settings.db_path
     init_db(target_db)
+    from src.storage import set_default_db
+    from src.web import api as web_api
+    set_default_db(target_db)
+    web_api.register(app)
     limiter = SlidingWindowRateLimiter(rate_limit_per_min or settings.rate_limit_per_min)
 
     def _get_engine() -> ThreatInferenceEngine:
