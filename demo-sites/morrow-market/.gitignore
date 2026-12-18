@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+instance/*.db
+.env
+
+# Local database and secrets
+instance/*.db
+.env
+__pycache__/
+*.pyc
