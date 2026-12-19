@@ -42,6 +42,16 @@
 </div>
 
 <section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Alert notifications</h2><button class="btn-secondary" id="notifyTest" type="button">Send test alert</button></div>
+    <div class="panel-body">
+        <div id="notifyChannels" class="row-gap"></div>
+        <p class="muted-cell" id="notifyInfo"></p>
+        <div class="error-banner hidden" id="notifyErr"></div>
+        <p class="muted-cell">Channels are set in <code>.env</code> (Telegram, Slack, Discord, webhook, e-mail) so secrets never pass through the browser. See <code>docs/INTEGRATION.md</code>.</p>
+    </div>
+</section>
+
+<section class="panel">
     <div class="panel-header"><h2 class="panel-title">Registered sites</h2></div>
     <div class="table-wrap"><table class="soc-table">
         <thead><tr><th>Name</th><th>Domain</th><th>Key</th><th>Requests</th><th>Threats</th><th>Last seen</th><th>ML threshold</th><th></th></tr></thead>

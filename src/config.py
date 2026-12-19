@@ -54,6 +54,10 @@ class Settings:
     brute_force_per_min: int = int(os.environ.get("BRUTE_FORCE_PER_MIN", "10"))
     flood_per_min: int = int(os.environ.get("FLOOD_PER_MIN", "300"))
     ml_learning_requests: int = int(os.environ.get("ML_LEARNING_REQUESTS", "1000"))     # clean requests before ML may alert on a new site (0 = off)
+    honeypot_paths: tuple = tuple(x.strip().lower().rstrip("/") for x in os.environ.get("HONEYPOT_PATHS", "/admin-backup,/.internal/debug,/private-api/export").split(",") if x.strip())
+    stuffing_users: int = int(os.environ.get("STUFFING_USERS_PER_5MIN", "8"))
+    enum_ids: int = int(os.environ.get("ENUM_IDS_PER_MIN", "25"))
+    scraper_paths: int = int(os.environ.get("SCRAPER_PATHS_PER_MIN", "40"))
     scan_distinct_404: int = int(os.environ.get("SCAN_DISTINCT_404", "20"))
 
     @property

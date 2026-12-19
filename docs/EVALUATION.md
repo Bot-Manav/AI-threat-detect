@@ -13,3 +13,10 @@
 ## Flow model (NSL-KDD)
 Duplicates removed before training. Validation ≈0.9996 acc (in-distribution, inflated). Official KDDTest+: acc 0.80, precision 0.97, recall 0.67, ROC-AUC 0.973.
 KDDTest+ contains attack variants absent from training, which is why accuracy plateaus near 80% for essentially every model on this benchmark.
+
+## v3.1 additions: what was and was not measured
+- New signature rules (SSRF variants, 10 CVE patterns, open redirect, prototype pollution) were re-run against the same normal-traffic sets: false-positive rate unchanged
+  (CSIC normal 0.0%, ECML normal 0.4%, synthetic benign 0.02%).
+- They are covered by unit tests with representative payloads, **not** measured on a labelled dataset (none is freely available for these classes), so recall on real-world variants is unknown.
+- Behaviour detectors (credential stuffing, enumeration, scraper) are threshold-based and unit-tested; thresholds are env-tunable (`STUFFING_USERS_PER_5MIN`, `ENUM_IDS_PER_MIN`, `SCRAPER_PATHS_PER_MIN`). Tune them on your traffic.
+- Reputation/geo come from public feeds and are only as accurate as those feeds (country-level; VPN/CDN/NAT users can appear as the provider's country).

@@ -16,6 +16,11 @@ Licences / terms (read before redistributing anything):
   * ECML/PKDD 2007 ..... challenge data, free for research; cite Raissi et al. (2007).
   * SecLists ........... MIT licence  (github.com/danielmiessler/SecLists).
   * fuzzdb ............. BSD-style    (github.com/fuzzdb-project/fuzzdb).
+  * IP intelligence (group "intel"; refreshed weekly, compiled to data/intel/):
+      - DB-IP Lite country (via sapics/ip-location-db) ... CC BY 4.0, "IP geolocation by DB-IP" (db-ip.com).
+      - IPsum (stamparm/ipsum) ........................... Unlicense; aggregated malicious-IP list.
+      - FireHOL level1 netset ............................ GPL-2.0 data; known attackers / bogons.
+      - Tor exit nodes (SecOps-Institute) ................ community list.
 The raw datasets are NOT bundled in this repository; this script fetches them
 from their public mirrors so you stay on the original terms.
 """
@@ -40,6 +45,11 @@ FUZZDB = f"{GH}/fuzzdb-project/fuzzdb/master"
 
 # (group, relative destination under data/, [candidate urls], note)
 SOURCES: list[tuple[str, str, list[str], str]] = [
+    # --- IP intelligence (geo + reputation) ---
+    ("intel", "intel/raw/dbip-country-ipv4.csv", [f"{GH}/sapics/ip-location-db/main/dbip-country/dbip-country-ipv4.csv"], "DB-IP Lite country, IPv4 (CC BY 4.0)"),
+    ("intel", "intel/raw/ipsum.txt", [f"{GH}/stamparm/ipsum/master/ipsum.txt"], "IPsum aggregated bad-IP feed"),
+    ("intel", "intel/raw/firehol_level1.netset", [f"{GH}/firehol/blocklist-ipsets/master/firehol_level1.netset"], "FireHOL level1"),
+    ("intel", "intel/raw/tor-exit-nodes.lst", [f"{GH}/SecOps-Institute/Tor-IP-Addresses/master/tor-exit-nodes.lst"], "Tor exit nodes"),
     # --- network flow (NSL-KDD) ---
     ("flow", "KDDTrain+.txt", [
         f"{GH}/defcom17/NSL_KDD/master/KDDTrain%2B.txt",
@@ -108,9 +118,34 @@ def _download(urls: list[str], dest: Path, timeout: int = 120) -> str | None:
     return None
 
 
+def compile_intel() -> None:
+    """Turn the raw feeds into compact, fast-loading files the app reads (data/intel/*)."""
+    import ipaddress
+    import numpy as np
+    raw, out = DATA / "intel" / "raw", DATA / "intel"
+    starts, ends, codes = [], [], []
+    for line in (raw / "dbip-country-ipv4.csv").read_text().splitlines():
+        a, b, cc = line.split(",")[:3]
+        starts.append(int(ipaddress.IPv4Address(a))); ends.append(int(ipaddress.IPv4Address(b))); codes.append(cc.upper())
+    order = np.argsort(starts)
+    np.savez_compressed(out / "geo_v4.npz", starts=np.array(starts, dtype=np.uint32)[order],
+                        ends=np.array(ends, dtype=np.uint32)[order], codes=np.array(codes)[order])
+    # IPsum: "ip<TAB>count" where count = number of independent blocklists naming the IP. Keep count >= 2.
+    kept = []
+    for line in (raw / "ipsum.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            ip, _, n = line.partition("\t")
+            if n.strip().isdigit() and int(n) >= 2:
+                kept.append(f"{ip}\t{n.strip()}")
+    (out / "ipsum_min2.tsv").write_text("\n".join(kept) + "\n")
+    (out / "firehol_level1.netset").write_text("\n".join(l for l in (raw / "firehol_level1.netset").read_text().splitlines() if l and not l.startswith("#")) + "\n")
+    (out / "tor_exit.txt").write_text("\n".join(l.strip() for l in (raw / "tor-exit-nodes.lst").read_text().splitlines() if l.strip()) + "\n")
+    print(f"  compiled intel: {len(starts):,} geo ranges, {len(kept):,} listed IPs -> {out}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", choices=["flow", "web", "payloads"], help="fetch one group only")
+    ap.add_argument("--only", choices=["flow", "web", "payloads", "intel"], help="fetch one group only")
     ap.add_argument("--force", action="store_true", help="re-download existing files")
     ap.add_argument("--list", action="store_true", help="list sources and exit")
     args = ap.parse_args()
@@ -126,7 +161,8 @@ def main() -> int:
     failed = 0
     for group, rel, urls, note in todo:
         dest = DATA / rel
-        if dest.exists() and not args.force:
+        stale = group == "intel" and dest.exists() and time.time() - dest.stat().st_mtime > 7 * 86400
+        if dest.exists() and not args.force and not stale:
             print(f"  = {rel} (exists)")
         else:
             t0 = time.time()
@@ -139,6 +175,8 @@ def main() -> int:
         manifest[rel] = {"group": group, "note": note, "source": urls[0],
                          "bytes": dest.stat().st_size, "sha256": _sha256(dest)}
 
+    if any(g == "intel" for g, *_ in todo) and not failed:
+        compile_intel()
     DATA.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
     print(f"\nManifest: {manifest_path}  ({len(manifest)} files, {failed} failed)")

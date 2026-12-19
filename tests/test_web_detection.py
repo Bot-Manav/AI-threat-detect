@@ -173,3 +173,75 @@ def test_scanner_behaviour_by_404s():
     for i in range(30):
         found += eng.observe("1", "203.0.113.20", "GET", f"/admin{i}", 404, False, 4000 + i)
     assert any(f.category == "Recon / Scanner" for f in found)
+
+
+# ------------------------------------------------------------ round-1 extensions ---
+from src.web.behavior import BehaviorEngine
+from src.web.http_event import from_dict as _fd
+from src.web.signatures import combine_weights as _cw, dominant_category as _dc, scan_event as _se
+
+
+def _cat(url, **kw):
+    ev = _fd({"method": kw.pop("method", "GET"), "url": url, "host": kw.pop("host", "xyz.com"), **kw})
+    hits = _se(ev)
+    return _dc(hits), _cw(hits), {h.rule_id for h in hits}
+
+
+@pytest.mark.parametrize("url,rule", [
+    ("/fetch?u=http://2130706433/admin", "SSRF-002"),
+    ("/fetch?u=http://0x7f000001/", "SSRF-002"),
+    ("/proxy?target=http://169.254.169.254/latest/meta-data/iam/security-credentials/", "SSRF-003"),
+    ("/img?src=http://abc.oastify.com/x", "SSRF-004"),
+    ("/a?x=%25%7B(%23_memberAccess%3D%40ognl.OgnlContext%40DEFAULT_MEMBER_ACCESS)%7D", "CVE-001"),
+    ("/template/aui/text-inline.vm?label=x", "CVE-003"),
+    ("/x?a=${script:javascript:java.lang.Runtime.getRuntime().exec('id')}", "CVE-008"),
+    ("/api?data[__proto__][isAdmin]=true", "PROTO-POLL-001"),
+])
+def test_new_signature_rules_fire(url, rule):
+    cat, score, rules = _cat(url)
+    assert rule in rules and score >= 0.5
+
+
+def test_open_redirect_only_flags_external_targets():
+    assert "REDIR-001" in _cat("/login?next=https://evil.example/phish")[2]
+    assert "REDIR-001" in _cat("/login?next=//evil.example")[2]
+    assert "REDIR-001" not in _cat("/login?next=/dashboard")[2]
+    assert "REDIR-001" not in _cat("/login?next=https://xyz.com/home")[2]
+    assert "REDIR-001" not in _cat("/login?next=https://app.xyz.com/home")[2]
+
+
+def test_nextjs_middleware_bypass_header():
+    assert "CVE-010" in _cat("/admin", headers={"x-middleware-subrequest": "middleware:middleware"})[2]
+
+
+def test_honeypot_path_is_critical():
+    cat, score, rules = _cat("/admin-backup/")
+    assert "HONEY-001" in rules and cat == "Honeypot Trigger" and score > 0.9
+    assert "HONEY-001" not in _cat("/about")[2]
+
+
+def test_credential_stuffing_vs_single_account_bruteforce():
+    b = BehaviorEngine(); t = 1000.0
+    out = []
+    for i in range(10):
+        out += b.observe("1", "9.9.9.9", "POST", "/login", 401, False, t + i, user=f"user{i}@mail.com")
+    assert any(f.category == "Credential Stuffing" for f in out)
+    b2 = BehaviorEngine(); out2 = []
+    for i in range(10):
+        out2 += b2.observe("1", "8.8.8.8", "POST", "/login", 401, False, t + i, user="alice")
+    assert not any(f.category == "Credential Stuffing" for f in out2)
+
+
+def test_api_enumeration_and_scraper_detection():
+    b = BehaviorEngine(); t = 2000.0; out = []
+    for i in range(30):
+        out += b.observe("1", "7.7.7.7", "GET", f"/api/users/{i}", 200, False, t + i * 0.5, id_key=("/api/users/{id}", str(i)))
+    assert any(f.category == "API Abuse" for f in out)
+    b = BehaviorEngine(); out = []
+    for i in range(45):
+        out += b.observe("1", "6.6.6.6", "GET", f"/products/p{i}", 200, False, t + i * 0.5, bot=True)
+    assert any(f.category == "Scraper / Bot" for f in out)
+    b = BehaviorEngine(); out = []
+    for i in range(45):
+        out += b.observe("1", "5.5.5.5", "GET", f"/products/p{i}", 200, False, t + i * 0.5, bot=False)
+    assert not any(f.category == "Scraper / Bot" for f in out)

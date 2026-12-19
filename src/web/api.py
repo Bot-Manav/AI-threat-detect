@@ -13,6 +13,7 @@ from src.config import settings
 from src.web import response as resp
 from src.web import storage_web as sw
 from src.web.detector import PLAYBOOKS, get_detector, load_metadata
+from src.web.intel import get_intel
 from src.web.http_event import HttpEvent, from_dict, parse_log_line
 from src.web.pipeline import get_pipeline
 
@@ -170,7 +171,9 @@ def health():
 @bp.route("/api/v1/web/overview")
 def overview():
     minutes = min(max(int(request.args.get("minutes", 60)), 5), 1440)
-    return _ok(**sw.overview(_site_arg(), minutes), pipeline=get_pipeline().stats())
+    data = sw.overview(_site_arg(), minutes)
+    cn = get_intel().countries
+    return _ok(**data, country_names={o["country"]: cn.get(o["country"], {}) for o in data["origins"]}, pipeline=get_pipeline().stats())
 
 
 @bp.route("/api/v1/web/events")
@@ -198,13 +201,92 @@ def event(eid: int):
     ev = sw.get_event(eid)
     if not ev:
         return _err("Event not found.", 404)
+    ev["intel"] = get_intel().lookup(ev.get("client_ip"))
     ev["playbook"] = (ev.get("request") or {}).get("playbook") or PLAYBOOKS.get(ev["category"], [])
     return _ok(event=ev)
 
 
 @bp.route("/api/v1/web/attackers")
 def attackers():
-    return _ok(attackers=sw.attackers(_site_arg(), hours=min(int(request.args.get("hours", 24)), 720)))
+    rows = sw.attackers(_site_arg(), hours=min(int(request.args.get("hours", 24)), 720))
+    intel = get_intel()
+    for r in rows:
+        i = intel.lookup(r["ip"])
+        r.update(country=i["country"], country_name=i["country_name"], reputation=i["reputation"], rep_reasons=i["reasons"])
+    return _ok(attackers=rows)
+
+
+@bp.route("/api/v1/web/incidents")
+def incidents():
+    return _ok(incidents=sw.list_incidents(_site_arg(), request.args.get("status") or None))
+
+
+@bp.route("/api/v1/web/incidents/<int:iid>", methods=["GET", "PATCH"])
+def incident(iid: int):
+    if request.method == "PATCH":
+        if (g := _csrf_guard()):
+            return g
+        d = request.get_json(silent=True) or {}
+        try:
+            if not sw.update_incident(iid, d.get("status"), d.get("note")):
+                return _err("Incident not found.", 404)
+        except ValueError as exc:
+            return _err(str(exc))
+        return _ok()
+    inc = sw.get_incident(iid)
+    if not inc:
+        return _err("Incident not found.", 404)
+    inc["intel"] = get_intel().lookup(inc["client_ip"])
+    seen, steps = set(), []
+    for cat in inc["categories"]:
+        for line in PLAYBOOKS.get(cat, [])[:2]:
+            if line not in seen:
+                seen.add(line); steps.append(line)
+    inc["playbook"] = steps[:8]
+    return _ok(incident=inc)
+
+
+@bp.route("/api/v1/web/report.pdf")
+def report_pdf():
+    from flask import Response
+    from src.web.report import build_pdf
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return _err("hours must be a number.")
+    pdf, name = build_pdf(_site_arg(), hours)
+    return Response(pdf, mimetype="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
+
+@bp.route("/api/v1/web/notify")
+def notify_status():
+    from src.web.notify import get_notifier
+    return _ok(notify=get_notifier().stats())
+
+
+@bp.route("/api/v1/web/notify/test", methods=["POST"])
+def notify_test():
+    blocked = _csrf_guard()
+    if blocked:
+        return blocked
+    from src.web.notify import channels, get_notifier
+    if not any(channels().values()):
+        return _err("No notification channel is configured. Set one in .env (see docs/INTEGRATION.md) and restart.")
+    return _ok(results=get_notifier().send_test())
+
+
+@bp.route("/api/v1/web/ip/<path:ip>")
+def ip_info(ip: str):
+    """Geo + reputation for one IP (offline data; AbuseIPDB added when ABUSEIPDB_KEY is set)."""
+    import ipaddress
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return _err("Not a valid IP address.")
+    info = get_intel().lookup(ip)
+    if request.args.get("deep") and get_intel().abuseipdb_enabled:
+        info["abuseipdb"] = get_intel().abuseipdb(ip)
+    return _ok(intel=info, abuseipdb_enabled=get_intel().abuseipdb_enabled, has_geo=get_intel().has_geo)
 
 
 @bp.route("/api/v1/web/block", methods=["POST"])
@@ -315,6 +397,11 @@ def test_attack():
 @bp.route("/traffic")
 def traffic_page():
     return render_template("traffic.html", active_page="traffic", sites=sw.list_sites(), categories=sorted(PLAYBOOKS))
+
+
+@bp.route("/incidents")
+def incidents_page():
+    return render_template("incidents.html", active_page="incidents", sites=sw.list_sites())
 
 
 @bp.route("/attackers")

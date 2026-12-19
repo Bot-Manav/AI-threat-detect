@@ -388,8 +388,9 @@
     // --- 3. Charts on /analytics and /explanation ---
     function initCharts() {
         if (typeof window.Chart === "undefined") return;
-        Chart.defaults.color = "#94a3b8";
-        Chart.defaults.borderColor = "#1e293b";
+        const cv = (n, d) => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || d;
+        Chart.defaults.color = cv("--text-secondary", "#94a3b8");
+        Chart.defaults.borderColor = cv("--border-subtle", "#1e293b");
         Chart.defaults.font.family = "'JetBrains Mono', monospace";
 
         const analyticsData = readJsonScript("analyticsData");

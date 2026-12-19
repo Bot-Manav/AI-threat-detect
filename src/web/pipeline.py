@@ -7,6 +7,7 @@ per-site threshold calibration and writes to SQLite in one transaction.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import queue
 import random
@@ -20,12 +21,33 @@ import numpy as np
 from src.config import settings
 from src.web import storage_web as sw
 from src.web.behavior import BehaviorEngine
+from src.web.intel import get_intel
+from src.web.notify import get_notifier
 from src.web.detector import PLAYBOOKS, get_detector
 from src.web.http_event import HttpEvent, redact_for_storage
 
 log = logging.getLogger("pipeline")
 BATCH = 256
 RESERVOIR = 4000
+_USER_FIELD = re.compile(r"^(?:user(?:name)?|email|login|uid|account|identifier|log|usr|handle)$", re.I)
+_ID_SEG = re.compile(r"/(\d{1,12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=/|$)", re.I)
+_ID_PARAM = re.compile(r"^(?:id|uid|user_?id|account_?id|order_?id|invoice_?id|doc(?:ument)?_?id|file_?id)$", re.I)
+_BOT_UA = re.compile(r"scrapy|python-requests|python-urllib|aiohttp|go-http-client|curl/|wget/|libwww|httpclient|okhttp|java/\d|node-fetch|axios/|headlesschrome|phantomjs|selenium|puppeteer|playwright|mechanize|colly|httpx", re.I)
+
+
+def _behaviour_hints(ev: HttpEvent) -> tuple[str | None, tuple[str, str] | None, bool]:
+    """Cheap per-request facts the behaviour engine needs: login username, object-ID in URL, automation UA."""
+    user = next((v for _, k, v in ev.inspection_targets() if k and _USER_FIELD.match(k) and v), None) if ev.method in ("POST", "PUT") else None
+    id_key = None
+    m = _ID_SEG.search(ev.path)
+    if m:
+        id_key = (_ID_SEG.sub("/{id}", ev.path), m.group(1))
+    else:
+        for k, v in ev.query_params():
+            if _ID_PARAM.match(k) and v.isdigit():
+                id_key = (ev.path + "?" + k + "={id}", v)
+                break
+    return user, id_key, bool(_BOT_UA.search(ev.headers.get("user-agent", "")))
 
 
 class IngestPipeline:
@@ -122,12 +144,19 @@ class IngestPipeline:
             keep = v.risk >= low_cut or random.random() < settings.store_benign_rate
             if keep:
                 rows.append(self._row(site, ev, v, ts))
-            for f in self.behavior.observe(str(sid), ev.client_ip, ev.method, ev.path, ev.status, v.is_threat, ts):
+            user, id_key, bot = _behaviour_hints(ev)
+            for f in self.behavior.observe(str(sid), ev.client_ip, ev.method, ev.path, ev.status, v.is_threat, ts,
+                                           user=user, id_key=id_key, bot=bot):
                 rows.append(self._behavior_row(site, ev, f, ts))
                 m[1] += 1
                 m[2] += int(f.severity in ("HIGH", "CRITICAL"))
         sw.insert_events(rows)
+        names = {site["id"]: site["name"] for site, _ in batch}
+        notifier = get_notifier()
+        for r in rows:
+            notifier.submit(r, names.get(r["site_id"], "site"), r.get("country"))
         sw.bump_minutes(minutes)
+        sw.link_incidents()
         self._maybe_calibrate(batch, det)
         self.processed += len(batch)
         ms = (time.perf_counter() - t0) * 1000 / max(len(batch), 1)
@@ -149,7 +178,8 @@ class IngestPipeline:
 
     def _row(self, site: dict[str, Any], ev: HttpEvent, v, ts: float) -> dict[str, Any]:
         keep_names = {h["param"].replace("(name)", "") for h in v.hits if h.get("param")}
-        return {"ts": ts, "site_id": site["id"], "client_ip": ev.client_ip, "method": ev.method, "host": ev.host,
+        ii = get_intel().lookup(ev.client_ip)
+        return {"country": ii["country"], "rep": ii["reputation"], "ts": ts, "site_id": site["id"], "client_ip": ev.client_ip, "method": ev.method, "host": ev.host,
                 "path": ev.path[:500], "url": ev.url[:1000], "risk": v.risk, "severity": v.severity, "is_threat": int(v.is_threat),
                 "category": v.category, "ml_prob": v.ml_prob, "sig_score": v.sig_score, "kind": "request", "status_code": ev.status,
                 "summary": v.summary, "owasp": v.owasp, "mitre": v.mitre, "hits_json": json.dumps(v.hits),
@@ -158,9 +188,12 @@ class IngestPipeline:
     def _behavior_row(self, site: dict[str, Any], ev: HttpEvent, f, ts: float) -> dict[str, Any]:
         return {"ts": ts, "site_id": site["id"], "client_ip": ev.client_ip, "method": "-", "host": ev.host, "path": "(behaviour)",
                 "url": f"{f.category} from {ev.client_ip}", "risk": f.risk, "severity": f.severity, "is_threat": 1, "category": f.category,
+                "country": get_intel().lookup(ev.client_ip)["country"], "rep": get_intel().lookup(ev.client_ip)["reputation"],
                 "ml_prob": 0.0, "sig_score": 0.0, "kind": "behavior", "status_code": None, "summary": f"{f.title}. {f.detail}",
-                "owasp": "A07:2021 Identification and Authentication Failures" if f.category == "Brute Force" else "",
-                "mitre": {"Brute Force": "T1110", "Request Flood": "T1499", "Recon / Scanner": "T1595"}.get(f.category, ""),
+                "owasp": {"Brute Force": "A07:2021 Identification and Authentication Failures", "Credential Stuffing": "A07:2021 Identification and Authentication Failures",
+                          "API Abuse": "API1:2023 Broken Object Level Authorization"}.get(f.category, ""),
+                "mitre": {"Brute Force": "T1110", "Request Flood": "T1499", "Recon / Scanner": "T1595", "Credential Stuffing": "T1110.004",
+                          "API Abuse": "T1213", "Scraper / Bot": "T1595.002", "Repeat Offender": "T1595"}.get(f.category, ""),
                 "hits_json": json.dumps([]), "ngrams_json": json.dumps([]),
                 "request_json": json.dumps({"playbook": PLAYBOOKS.get(f.category, [])}), "source": "behavior"}
 

@@ -11,10 +11,18 @@
 </div>
 
 <section class="kpi-strip" id="kpiStrip">
-    <div class="kpi-card"><div class="kpi-label">Requests / min</div><div class="kpi-value accent" id="kRpm">—</div><div class="kpi-meta" id="kReq24">— in 24h</div></div>
-    <div class="kpi-card"><div class="kpi-label">Threats (24h)</div><div class="kpi-value" id="kThreats">—</div><div class="kpi-meta"><span id="kHigh">—</span> high / critical</div></div>
-    <div class="kpi-card"><div class="kpi-label">Open to triage</div><div class="kpi-value warn" id="kOpen">—</div><div class="kpi-meta">awaiting analyst</div></div>
-    <div class="kpi-card"><div class="kpi-label">Attacker IPs (24h)</div><div class="kpi-value" id="kAttackers">—</div><div class="kpi-meta"><span id="kBlocked">—</span> blocked</div></div>
+    <div class="kpi-card kpi-gauge" title="Heuristic from the last 24h: high/critical findings weigh most">
+        <div class="kpi-label">Threat level</div>
+        <svg class="gauge" viewBox="0 0 140 80" role="img" aria-label="Threat level gauge">
+            <path class="g-track" d="M10 70 A60 60 0 0 1 130 70"/>
+            <path class="g-val" id="gArc" d="M10 70 A60 60 0 0 1 130 70" stroke-dasharray="188.5" stroke-dashoffset="188.5"/>
+        </svg>
+        <div class="gauge-read"><div class="gauge-level" id="gLevel">—</div><div class="gauge-sub" id="gScore">&nbsp;</div></div>
+    </div>
+    <div class="kpi-card"><div class="kpi-label">Requests / min</div><div class="kpi-value accent is-loading" id="kRpm">0</div><div class="kpi-meta" id="kReq24">— in 24h</div><svg class="kpi-spark" id="spA" viewBox="0 0 100 26" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+    <div class="kpi-card"><div class="kpi-label">Threats (24h)</div><div class="kpi-value danger is-loading" id="kThreats">0</div><div class="kpi-meta"><span id="kHigh">—</span> high / critical</div><svg class="kpi-spark" id="spB" viewBox="0 0 100 26" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+    <div class="kpi-card"><div class="kpi-label">Open to triage</div><div class="kpi-value warn is-loading" id="kOpen">0</div><div class="kpi-meta">awaiting analyst</div></div>
+    <div class="kpi-card"><div class="kpi-label">Attacker IPs (24h)</div><div class="kpi-value is-loading" id="kAttackers">0</div><div class="kpi-meta"><span id="kBlocked">—</span> blocked</div></div>
     <div class="kpi-card"><div class="kpi-label">Pipeline</div><div class="kpi-value ok" id="kQueue">—</div><div class="kpi-meta" id="kPipe">queue / scoring latency</div></div>
 </section>
 
@@ -28,7 +36,18 @@
     <input id="fQ" type="search" placeholder="Search URL / summary" aria-label="Search" maxlength="100" />
     <label class="check"><input type="checkbox" id="fThreats" checked /> Threats only</label>
     <button class="btn-secondary" id="fPause" type="button">Pause</button>
+    <select id="rHours" aria-label="Report window"><option value="24">Report: 24 h</option><option value="168">Report: 7 days</option><option value="720">Report: 30 days</option></select>
+    <a class="btn-secondary" id="rLink" href="/api/v1/web/report.pdf?hours=24" download>Download PDF</a>
 </div>
+
+<section class="panel map-panel">
+    <div class="panel-header"><h2 class="panel-title">Attack origins · last 24h</h2><span class="muted-cell" id="mapNote"></span></div>
+    <div class="panel-body map-body">
+        <div class="world-map" id="worldMap" role="img" aria-label="World map of attack origins"></div>
+        <div id="originList" class="bar-list origin-list"></div>
+    </div>
+    <div class="map-credit">Country data: IP geolocation by <a href="https://db-ip.com" rel="noopener noreferrer" target="_blank">DB-IP</a> (CC BY 4.0)</div>
+</section>
 
 <div class="traffic-grid">
     <section class="panel">

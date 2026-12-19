@@ -521,12 +521,12 @@ a:hover {
 
 .verdict-banner.threat {
     border-color: rgba(239, 68, 68, 0.45);
-    background: linear-gradient(90deg, rgba(239, 68, 68, 0.12), rgba(15, 21, 30, 0.9));
+    background: linear-gradient(90deg, rgba(239, 68, 68, 0.12), var(--bg-surface));
 }
 
 .verdict-banner.safe {
     border-color: rgba(16, 185, 129, 0.45);
-    background: linear-gradient(90deg, rgba(16, 185, 129, 0.11), rgba(15, 21, 30, 0.9));
+    background: linear-gradient(90deg, rgba(16, 185, 129, 0.11), var(--bg-surface));
 }
 
 .risk-score-big {

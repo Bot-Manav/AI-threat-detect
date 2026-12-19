@@ -72,6 +72,35 @@ PLAYBOOKS: dict[str, list[str]] = {
         "Enforce account lockout / progressive delays and MFA; check whether any attempt succeeded (200/302 after many 401s).",
         "Block or CAPTCHA the source IP and reset passwords for targeted accounts.",
     ],
+    "Known CVE Exploit": [
+        "Identify the product/CVE from the evidence, and check that it is installed and patched on this site's stack.",
+        "If the product is present and unpatched, treat as an emergency: patch or isolate, and review logs for earlier successful requests.",
+        "Block the source IP and look for follow-up requests (web shells, new admin users, outbound connections).",
+    ],
+    "Open Redirect": [
+        "Check the redirect handler validates the target against an allow-list of your own paths/domains.",
+        "Search for the same link in emails/ads: open redirects are commonly used to make phishing links look legitimate.",
+    ],
+    "Prototype Pollution": [
+        "Review code that merges user-supplied JSON/query objects into existing objects (lodash merge, Object.assign loops).",
+        "Reject or strip __proto__ / constructor / prototype keys at the input layer and update affected libraries.",
+    ],
+    "Credential Stuffing": [
+        "Many different accounts were tried from one source: likely a leaked-credential list. Block the IP and add rate limiting per IP and per account.",
+        "Force a password reset for any accounts that logged in successfully from this IP, and enable MFA / CAPTCHA on login.",
+    ],
+    "API Abuse": [
+        "Sequential object IDs were requested: verify the endpoint enforces per-user ownership checks (BOLA/IDOR).",
+        "Check access logs for 200 responses to IDs the caller should not own; use unpredictable IDs and rate limits.",
+    ],
+    "Scraper / Bot": [
+        "Decide whether this is a legitimate crawler (search engine, partner) or content scraping; verify via reverse DNS for known bots.",
+        "Apply rate limiting or a challenge for unverified automation, and consider robots.txt + bot-management rules.",
+    ],
+    "Honeypot Trigger": [
+        "A URL that no real user should visit was requested: the source is almost certainly a scanner or attacker. Block the IP.",
+        "Review what else this IP requested (Attackers view) and keep the honeypot paths listed under Disallow in robots.txt.",
+    ],
     "Request Flood": ["Apply rate limiting / connection limits at the edge; consider a CDN/WAF challenge for this IP."],
     "Protocol Anomaly": ["Malformed or unusual HTTP structure: confirm the front-end proxy normalises requests; block repeat offenders."],
     "Anomalous Request": [

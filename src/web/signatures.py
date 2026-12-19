@@ -134,6 +134,80 @@ RULES: tuple[Rule, ...] = (
     Rule("RECON-004", "Web-shell / backdoor filename", "Web Shell", 8.5, _r(r"/(?:c99|r57|wso|b374k|alfa|china[-_]?chopper|webshell|backdoor|shell|cmd|up(?:load)?er?|eval-stdin|0wn|hack|xmlrpc_server|bypass)\w{0,6}\.(?:php\d?|asp|aspx|jsp|jspx|cgi|pl|py)\b"), where=("path",), owasp=_A03, mitre="T1505.003"),
 )
 
+_CVE = "Known CVE Exploit"
+_EXTRA: tuple[Rule, ...] = (
+    # ---- SSRF family (extends SSRF-001) ----
+    Rule("SSRF-002", "Obfuscated internal IP (decimal/hex/octal) in URL", "SSRF", 7.0,
+         _r(r"(?:https?|gopher|dict|ftp)://(?:[^/\s@]*@)?(?:\d{8,10}|0x[0-9a-f]{8}|0[0-7]{3,4}\.\d+\.\d+\.\d+|\d+\.\d+\.\d+\.\d+\s*@|\[(?:::ffff:)?[0-9a-f:.]+\])(?:[:/?#]|$)"),
+         where=("query", "body", "header"), owasp=_A10, mitre="T1190"),
+    Rule("SSRF-003", "Cloud instance-metadata path or address", "SSRF", 8.5,
+         _r(r"169\.254\.169\.254|/latest/(?:meta-data|user-data|api/token)|/computemetadata/v1|/metadata/instance\?api-version|/openstack/latest/(?:meta_data|user_data)|metadata\.(?:google|tencentyun)\.internal|instance-data\b|fd00:ec2::254"),
+         where=("path", "query", "body", "header"), owasp=_A10, mitre="T1552.005"),
+    Rule("SSRF-004", "Out-of-band callback / DNS-rebinding domain", "SSRF", 6.5,
+         _r(r"\b(?:[\w-]+\.)?(?:nip\.io|xip\.io|sslip\.io|localtest\.me|lvh\.me|burpcollaborator\.net|oastify\.com|oast\.(?:pro|live|site|online|fun|me)|interact\.sh|dnslog\.cn|ceye\.io|requestbin\.(?:net|com)|pipedream\.net|canarytokens\.com)\b"),
+         where=("query", "body", "header", "path"), owasp=_A10, mitre="T1190"),
+    # ---- Known CVE / framework exploit patterns ----
+    Rule("CVE-001", "Struts2 / OGNL expression injection", _CVE, 9.5,
+         _r(r"[%$]\{\s*\(?\s*#(?:_?memberaccess|context|attr|session|request|parameters|application)|#_memberaccess|\(#\w+=@(?:java|ognl)|@java\.lang\.runtime@|ognlcontext|multipart/form-data'\)\.\(#"),
+         owasp=_A06, mitre="T1190"),
+    Rule("CVE-002", "Exchange ProxyLogon/ProxyShell indicators", _CVE, 9.0,
+         _r(r"\bx-(?:be|anon)resource\b|/autodiscover/autodiscover\.json\?[^ ]*@|/ecp/(?:ddi/)?\w+\.(?:js|svc)\b.*(?:x-beresource|ddi)|/owa/auth/x\.js"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-003", "Confluence / Atlassian OGNL or template RCE path", _CVE, 9.0,
+         _r(r"/template/aui/text-inline\.vm|/pages/createpage-entervariables\.action|/pages/doenterpagevariables\.action|/rest/tinymce/1/macro/preview|/%24%7b[^/]*%7d/"), where=("path", "query"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-004", "Drupal render-array injection (Drupalgeddon)", _CVE, 9.0,
+         _r(r"\[?#(?:post_render|lazy_builder|pre_render|access_callback|value)\]?\s*(?:\[\d*\]\s*)?=|(?:\[|%5b)#(?:post_render|lazy_builder|pre_render|access_callback)"), where=("query", "body"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-005", "VPN / gateway appliance path-traversal exploit", _CVE, 9.0,
+         _r(r"/vpn/\.\./vpns/|/vpns/portal/scripts/|/tmui/login\.jsp/\.\.;/|/mgmt/tm/util/bash|/remote/fgt_lang\?lang=|/dana-na/\.\./dana/|/\.\./\.\./\.\./\.\./(?:etc|windows)/|/cgi-bin/\.%2e/"), where=("path", "query"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-006", "WebLogic / Tomcat / JBoss deserialization endpoint abuse", _CVE, 8.5,
+         _r(r"/wls-wsat/coordinatorporttype|/_async/asyncresponseservice|/bea_wls_deployment_internal|/console/css/%25?2e|/invoker/(?:readonly|jmxinvoker)|/jbossmq-httpil|/web-console/invoker"), where=("path",), owasp=_A06, mitre="T1190"),
+    Rule("CVE-007", "PHP-CGI argument injection / auto-prepend", _CVE, 9.0,
+         _r(r"\xad\s*d\b|\s-d\s+(?:allow_url_include|auto_prepend_file|auto_append_file)|auto_prepend_file\s*=\s*php://input|allow_url_include\s*=\s*(?:1|on)"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-008", "Text4Shell / Commons-Text interpolation", _CVE, 9.0,
+         _r(r"\$\{\s*(?:script|dns|url|file|resource|xml|prefix|sys|const|localhost|base64decoder|base64encoder)\s*:"), owasp=_A06, mitre="T1190"),
+    Rule("CVE-009", "Server-side prototype pollution / React Server Components exploit", _CVE, 8.0,
+         _r(r"__proto__\s*[\[\]\"':.=]+\s*(?:then|constructor|status|polluted|isadmin|outputfunctionname|shell|execargv)|\$\d+:__proto__|\"status\"\s*:\s*\"resolved_model\"|constructor\s*\[\s*['\"]?prototype"), where=("query", "body"), owasp=_A06, mitre="T1190"),
+    Rule("PROTO-POLL-001", "Prototype pollution key", "Prototype Pollution", 6.5,
+         _r(r"(?:^|[\[.\"'&])__proto__(?:$|[\]\.\"'=:&])|constructor\s*(?:\.|\[\s*['\"]?)prototype"), where=("query", "body"), owasp="A08:2021 Software and Data Integrity Failures", mitre="T1190"),
+)
+RULES = RULES + _EXTRA
+
+# Request-structure checks that need parameter *names* ---------------------------------------------
+_REDIRECT_PARAM = re.compile(r"^(?:url|uri|redirect(?:_?(?:uri|url|to))?|next|return(?:_?(?:to|url|path))?|returnurl|continue|dest(?:ination)?|goto|target|callback|forward|rurl|out|view|link|to|r)$", I)
+_EXTERNAL_URL = re.compile(r"^\s*(?:https?:)?[/\\]{2,}([^/\\?#\s@]+)|^\s*https?://(?:[^/\s@]*@)?([^/\\?#\s:]+)", I)
+
+
+def _host_of(ev: HttpEvent) -> str:
+    h = (ev.host or ev.headers.get("host") or "").lower()
+    return h.split(":")[0].removeprefix("www.")
+
+
+def _open_redirect_hits(ev: HttpEvent) -> list[Hit]:
+    hits: list[Hit] = []
+    own = _host_of(ev)
+    for loc, name, value in ev.inspection_targets():
+        if loc not in ("query", "body") or not name or not _REDIRECT_PARAM.match(name):
+            continue
+        n = normalize(value)
+        m = _EXTERNAL_URL.match(n.text)
+        if not m:
+            continue
+        target = (m.group(1) or m.group(2) or "").lower().split(":")[0].removeprefix("www.")
+        if target and target != own and not (own and target.endswith("." + own)):
+            hits.append(Hit("REDIR-001", "Redirect parameter points to an external host", "Open Redirect", 5.0, loc, name,
+                            _snippet(n.text, m), "A01:2021 Broken Access Control", "T1566.002"))
+    return hits
+
+
+def _honeypot_hits(ev: HttpEvent) -> list[Hit]:
+    from src.config import settings
+    path = normalize(ev.path).text.lower().rstrip("/")
+    for trap in settings.honeypot_paths:
+        if trap and (path == trap or path.startswith(trap + "/")):
+            return [Hit("HONEY-001", "Request to honeypot URL (no legitimate user links here)", "Honeypot Trigger", 9.5, "path", "", trap,
+                        "A05:2021 Security Misconfiguration", "T1595")]
+    return []
+
+
 _BY_LOCATION: dict[str, tuple[Rule, ...]] = {
     loc: tuple(r for r in RULES if loc in r.where) for loc in ("path", "query", "body", "header")
 }
@@ -191,6 +265,11 @@ def scan_event(ev: HttpEvent) -> list[Hit]:
         hits.append(Hit("PROTO-003", "Excessively long URL (possible overflow/fuzzing)", "Protocol Anomaly", 4.0, "path", "", f"{len(ev.url)} bytes", _A05, "T1190"))
     if "transfer-encoding" in ev.headers and "content-length" in ev.headers:
         hits.append(Hit("PROTO-001", "Request-smuggling header combination", "Protocol Anomaly", 6.5, "header", "transfer-encoding", "TE + CL", _A05, "T1190"))
+    if "x-middleware-subrequest" in ev.headers:
+        hits.append(Hit("CVE-010", "Next.js middleware-bypass header (CVE-2025-29927)", _CVE, 9.0, "header", "x-middleware-subrequest",
+                        ev.headers["x-middleware-subrequest"][:60], _A06, "T1190"))
+    hits.extend(_open_redirect_hits(ev))
+    hits.extend(_honeypot_hits(ev))
     for loc, name, value in ev.inspection_targets():
         # Cookie values are scanned as one string; accept header only for evasion probes
         if loc == "header" and name in ("accept", "accept-language", "accept-encoding", "content-type") and len(value) < 120 and "${" not in value and "()" not in value:
@@ -218,9 +297,9 @@ def combine_weights(hits: list[Hit]) -> float:
     return 1.0 - keep
 
 
-_PRIORITY = ["Remote Code Execution", "Log4Shell / JNDI", "Shellshock", "Command Injection", "SQL Injection", "Deserialization",
+_PRIORITY = ["Known CVE Exploit", "Honeypot Trigger", "Remote Code Execution", "Log4Shell / JNDI", "Shellshock", "Command Injection", "SQL Injection", "Deserialization",
              "XXE", "Template Injection", "SSRF", "Web Shell", "Cross-Site Scripting", "LDAP Injection", "XPath Injection",
-             "SSI Injection", "Path Traversal", "Header Injection", "Recon / Scanner", "Protocol Anomaly"]
+             "SSI Injection", "Path Traversal", "Prototype Pollution", "Open Redirect", "Header Injection", "Recon / Scanner", "Protocol Anomaly"]
 
 
 def dominant_category(hits: list[Hit]) -> str | None:

@@ -57,6 +57,20 @@ def init_web_db() -> None:
             created_at REAL NOT NULL, expires_at REAL, active INTEGER DEFAULT 1);
         CREATE UNIQUE INDEX IF NOT EXISTS ux_block ON blocklist(ip, IFNULL(site_id, 0)) WHERE active = 1;
         """)
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS incidents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, site_id INTEGER NOT NULL, client_ip TEXT NOT NULL, title TEXT, severity TEXT,
+            status TEXT DEFAULT 'open', first_seen REAL NOT NULL, last_seen REAL NOT NULL, event_count INTEGER DEFAULT 0,
+            max_risk REAL DEFAULT 0, categories_json TEXT DEFAULT '[]', note TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS ix_inc_status ON incidents(status, last_seen);
+        CREATE INDEX IF NOT EXISTS ix_inc_ip ON incidents(site_id, client_ip, last_seen);
+        """)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(web_events)")}
+        for col in ("country TEXT", "rep TEXT", "incident_id INTEGER"):                      # added in v3.1 (IP intel); safe on old databases
+            if col.split()[0] not in cols:
+                c.execute(f"ALTER TABLE web_events ADD COLUMN {col}")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_we_country ON web_events(country, ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_we_incident ON web_events(incident_id)")
 
 
 # ------------------------------------------------------------------ sites ---
@@ -116,9 +130,9 @@ def insert_events(rows: list[dict[str, Any]]) -> None:
         return
     with db() as c:
         c.executemany("""INSERT INTO web_events(ts,site_id,client_ip,method,host,path,url,risk,severity,is_threat,category,
-            ml_prob,sig_score,kind,status_code,summary,owasp,mitre,hits_json,ngrams_json,request_json,source,updated_at)
+            ml_prob,sig_score,kind,status_code,summary,owasp,mitre,hits_json,ngrams_json,request_json,source,updated_at,country,rep)
             VALUES (:ts,:site_id,:client_ip,:method,:host,:path,:url,:risk,:severity,:is_threat,:category,:ml_prob,:sig_score,
-            :kind,:status_code,:summary,:owasp,:mitre,:hits_json,:ngrams_json,:request_json,:source,:ts)""", rows)
+            :kind,:status_code,:summary,:owasp,:mitre,:hits_json,:ngrams_json,:request_json,:source,:ts,:country,:rep)""", rows)
 
 
 def bump_minutes(counts: dict[tuple[int, int], list[int]]) -> None:
@@ -215,6 +229,8 @@ def overview(site_id: int | None = None, minutes: int = 60) -> dict[str, Any]:
         paths = c.execute(f"SELECT path,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? AND kind='request' {sc} GROUP BY path ORDER BY n DESC LIMIT 8", (day, *sa)).fetchall()
         sev = c.execute(f"SELECT severity,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? {sc} GROUP BY severity", (day, *sa)).fetchall()
         blocked = c.execute("SELECT COUNT(*) FROM blocklist WHERE active=1").fetchone()[0]
+        orig = c.execute(f"""SELECT country, COUNT(*) threats, COUNT(DISTINCT client_ip) ips, SUM(severity IN ('HIGH','CRITICAL')) high, MAX(ts) last_ts
+            FROM web_events WHERE is_threat=1 AND country IS NOT NULL AND ts>=? {sc} GROUP BY country ORDER BY threats DESC LIMIT 40""", (day, *sa)).fetchall()
     by_min = {r["minute"]: r for r in mins}
     series = []
     for m in range(since_min, int(now // 60) + 1):
@@ -224,7 +240,7 @@ def overview(site_id: int | None = None, minutes: int = 60) -> dict[str, Any]:
     return {"kpi": {"requests_24h": reqs24, "threats_24h": k["threats"], "high_24h": k["high"], "open_threats": k["open_threats"],
                     "attackers_24h": k["attackers"], "rpm": round(last5, 1), "blocked_ips": blocked},
             "series": series, "categories": [dict(r) for r in cats], "top_paths": [dict(r) for r in paths],
-            "severity": {r["severity"]: r["n"] for r in sev}}
+            "severity": {r["severity"]: r["n"] for r in sev}, "origins": [dict(r) for r in orig]}
 
 
 def attackers(site_id: int | None = None, hours: int = 24, limit: int = 50) -> list[dict[str, Any]]:
@@ -299,3 +315,85 @@ def purge(retention_days: int) -> int:
         c.execute("DELETE FROM web_minutes WHERE minute<?", (int(cutoff // 60),))
         c.execute("UPDATE blocklist SET active=0 WHERE active=1 AND expires_at IS NOT NULL AND expires_at<?", (time.time(),))
     return n
+
+
+# -------------------------------------------------------------- incidents ---
+INCIDENT_GAP_S = 30 * 60          # a pause longer than this starts a new incident for the same attacker
+_SEV_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+
+def link_incidents() -> int:
+    """Attach freshly stored threat events to an open incident for the same site + source IP (or open a new one)."""
+    now = time.time()
+    with db() as c:
+        rows = c.execute("""SELECT id, site_id, client_ip, ts, severity, risk, category FROM web_events
+            WHERE incident_id IS NULL AND is_threat=1 AND client_ip IS NOT NULL ORDER BY id LIMIT 3000""").fetchall()
+        groups: dict[tuple[int, str], list[sqlite3.Row]] = {}
+        for r in rows:
+            groups.setdefault((r["site_id"], r["client_ip"]), []).append(r)
+        for (sid, ip), evs in groups.items():
+            first = min(e["ts"] for e in evs)
+            inc = c.execute("""SELECT * FROM incidents WHERE site_id=? AND client_ip=? AND status IN ('open','investigating')
+                AND last_seen>=? ORDER BY last_seen DESC LIMIT 1""", (sid, ip, first - INCIDENT_GAP_S)).fetchone()
+            cats = json.loads(inc["categories_json"]) if inc else []
+            for e in sorted(evs, key=lambda x: x["ts"]):
+                if e["category"] and e["category"] not in cats:
+                    cats.append(e["category"])        # ordered by first appearance = attack stages
+            sev = max([e["severity"] for e in evs] + ([inc["severity"]] if inc else []), key=lambda x: _SEV_RANK.get(x, 0))
+            mx = max([e["risk"] or 0 for e in evs] + ([inc["max_risk"]] if inc else []))
+            last = max(e["ts"] for e in evs)
+            title = (f"{cats[0]} from {ip}" if len(cats) == 1 else f"Multi-stage attack from {ip}: {' → '.join(cats[:4])}")
+            if inc:
+                iid = inc["id"]
+                c.execute("""UPDATE incidents SET severity=?, last_seen=MAX(last_seen, ?), event_count=event_count+?, max_risk=?,
+                    categories_json=?, title=?, updated_at=? WHERE id=?""", (sev, last, len(evs), mx, json.dumps(cats), title, now, iid))
+            else:
+                iid = c.execute("""INSERT INTO incidents(site_id,client_ip,title,severity,first_seen,last_seen,event_count,max_risk,categories_json,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (sid, ip, title, sev, first, last, len(evs), mx, json.dumps(cats), now, now)).lastrowid
+            c.executemany("UPDATE web_events SET incident_id=? WHERE id=?", [(iid, e["id"]) for e in evs])
+    return len(rows)
+
+
+def list_incidents(site_id: int | None = None, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    where, args = ["1=1"], []
+    if site_id:
+        where.append("site_id=?"); args.append(site_id)
+    if status:
+        where.append("status=?"); args.append(status)
+    with db() as c:
+        rows = c.execute(f"""SELECT i.*, s.name site_name FROM incidents i LEFT JOIN sites s ON s.id=i.site_id WHERE {' AND '.join(where)}
+            ORDER BY CASE i.status WHEN 'open' THEN 0 WHEN 'investigating' THEN 1 ELSE 2 END,
+                     CASE i.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END, i.last_seen DESC LIMIT ?""",
+                         (*args, min(limit, 500))).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r); d["categories"] = json.loads(d.pop("categories_json") or "[]"); out.append(d)
+    return out
+
+
+def get_incident(iid: int) -> dict[str, Any] | None:
+    with db() as c:
+        r = c.execute("SELECT i.*, s.name site_name FROM incidents i LEFT JOIN sites s ON s.id=i.site_id WHERE i.id=?", (iid,)).fetchone()
+        if not r:
+            return None
+        evs = c.execute("""SELECT id, ts, severity, risk, category, method, url, summary, status, kind FROM web_events
+            WHERE incident_id=? ORDER BY ts LIMIT 300""", (iid,)).fetchall()
+    d = dict(r); d["categories"] = json.loads(d.pop("categories_json") or "[]"); d["events"] = [dict(e) for e in evs]
+    return d
+
+
+def update_incident(iid: int, status: str | None = None, note: str | None = None) -> bool:
+    sets, args = ["updated_at=?"], [time.time()]
+    if status:
+        if status not in EVENT_STATUSES:
+            raise ValueError("invalid status")
+        sets.append("status=?"); args.append(status)
+    if note is not None:
+        sets.append("note=?"); args.append(note[:2000])
+    with db() as c:
+        cur = c.execute(f"UPDATE incidents SET {', '.join(sets)} WHERE id=?", (*args, iid))
+        if cur.rowcount and status:           # closing/triaging an incident applies to its open events too
+            c.execute("UPDATE web_events SET status=?, updated_at=? WHERE incident_id=? AND status IN ('open','investigating')", (status, time.time(), iid))
+            if status == "false_positive":
+                c.execute("UPDATE web_events SET feedback='fp' WHERE incident_id=?", (iid,))
+    return cur.rowcount > 0

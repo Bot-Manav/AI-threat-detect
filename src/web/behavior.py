@@ -33,6 +33,9 @@ class Finding:
 @dataclass
 class _IpState:
     reqs: deque = field(default_factory=deque)          # (ts, path, status, is_login_post, flagged)
+    users: deque = field(default_factory=deque)         # (ts, username) on login-style POSTs, 5 min window
+    ids: deque = field(default_factory=deque)           # (ts, path template, id) for ID-in-URL requests, 60 s window
+    bot_paths: deque = field(default_factory=deque)     # (ts, path) from automation-like user agents, 60 s window
     last_alert: dict[str, float] = field(default_factory=dict)
     threat_ts: deque = field(default_factory=deque)
 
@@ -43,7 +46,8 @@ class BehaviorEngine:
         self._lock = threading.Lock()
 
     def observe(self, site: str, ip: str | None, method: str, path: str, status: int | None,
-                flagged: bool, ts: float | None = None) -> list[Finding]:
+                flagged: bool, ts: float | None = None, user: str | None = None,
+                id_key: tuple[str, str] | None = None, bot: bool = False) -> list[Finding]:
         if not ip:
             return []
         now = ts or time.time()
@@ -58,6 +62,17 @@ class BehaviorEngine:
                 self._state.move_to_end(key)
             is_login_post = method in ("POST", "PUT") and bool(LOGIN_PATH.search(path))
             st.reqs.append((now, path, status, is_login_post, flagged))
+            if user and is_login_post:
+                st.users.append((now, user.lower()[:80]))
+            if id_key:
+                st.ids.append((now, id_key[0], id_key[1]))
+            if bot:
+                st.bot_paths.append((now, path))
+            while st.users and st.users[0][0] < now - 300:
+                st.users.popleft()
+            for dq in (st.ids, st.bot_paths):
+                while dq and dq[0][0] < now - WINDOW_S:
+                    dq.popleft()
             cutoff = now - WINDOW_S
             while st.reqs and st.reqs[0][0] < cutoff:
                 st.reqs.popleft()
@@ -99,6 +114,22 @@ class BehaviorEngine:
             out.append(Finding("Recon / Scanner", "MEDIUM", 62.0, f"Forced browsing / scanning from {ip}",
                                f"{len(not_found) if scan_by_status else len(distinct)} distinct "
                                f"{'404 paths' if scan_by_status else 'paths'} in {WINDOW_S}s"))
+        distinct_users = {u for _, u in st.users}
+        if len(distinct_users) >= settings.stuffing_users and self._cool(st, "stuffing", now):
+            out.append(Finding("Credential Stuffing", "HIGH", 86.0, f"Credential stuffing pattern from {ip}",
+                               f"{len(distinct_users)} different usernames tried on login endpoints in 5 minutes "
+                               "(brute force hits one account many times; stuffing tries many accounts with leaked passwords)."))
+        by_tpl: dict[str, set[str]] = {}
+        for _, tpl, i in st.ids:
+            by_tpl.setdefault(tpl, set()).add(i)
+        worst = max(by_tpl.items(), key=lambda kv: len(kv[1]), default=None)
+        if worst and len(worst[1]) >= settings.enum_ids and self._cool(st, "enum", now):
+            sev, risk = ("HIGH", 76.0) if len(worst[1]) < 4 * settings.enum_ids else ("CRITICAL", 88.0)
+            out.append(Finding("API Abuse", sev, risk, f"Object-ID enumeration from {ip}",
+                               f"{len(worst[1])} different IDs requested on {worst[0]} in {WINDOW_S}s: possible BOLA/IDOR data harvesting."))
+        if len({p for _, p in st.bot_paths}) >= settings.scraper_paths and self._cool(st, "scraper", now):
+            out.append(Finding("Scraper / Bot", "MEDIUM", 55.0, f"Automated crawling from {ip}",
+                               f"{len({p for _, p in st.bot_paths})} distinct paths in {WINDOW_S}s with an automation-style user agent."))
         if len(st.threat_ts) >= 5 and self._cool(st, "repeat", now):
             out.append(Finding("Repeat Offender", "HIGH", 80.0, f"{ip} triggered {len(st.threat_ts)} threat alerts in 10 minutes",
                                "Persistent attacker: consider blocking at the edge."))

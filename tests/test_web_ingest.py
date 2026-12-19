@@ -123,3 +123,106 @@ def test_stored_text_is_not_html_rendered(env) -> None:
     _wait(c)
     js = c.get("/static/js/web.js").get_data(as_text=True)
     assert ".innerHTML" not in js
+
+
+def test_theme_assets_and_toggle_present(env) -> None:
+    c, _, _ = env
+    html = c.get("/traffic").get_data(as_text=True)
+    assert "themeToggle" in html and "css/theme.css" in html and "js/theme.js" in html
+    for p in ("/static/css/theme.css", "/static/js/theme.js"):
+        assert c.get(p).status_code == 200
+
+
+def test_ip_intel_endpoint_and_map_origins(env) -> None:
+    c, h, _ = env
+    r = c.get("/api/v1/web/ip/91.240.118.9").get_json()
+    assert r["success"] and r["intel"]["country"] and r["intel"]["reputation"] in ("malicious", "suspicious", "no reports", "unknown")
+    assert c.get("/api/v1/web/ip/not-an-ip").status_code == 400
+    assert get_intel_private()["private"] is True
+    sid = c.get("/api/v1/web/sites").get_json()["sites"][0]["id"]
+    c.post("/api/v1/web/test-attack", json={"site_id": sid}, headers=CSRF)
+    _wait(c, 5)
+    o = c.get("/api/v1/web/overview").get_json()
+    assert o["origins"] and o["country_names"]
+    atk = c.get("/api/v1/web/attackers").get_json()["attackers"]
+    assert atk and "reputation" in atk[0] and "country" in atk[0]
+
+
+def get_intel_private():
+    from src.web.intel import get_intel
+    return get_intel().lookup("10.1.2.3")
+
+
+def test_new_behaviour_rows_have_mitre(env) -> None:
+    c, h, _ = env
+    for i in range(10):
+        c.post("/api/v1/ingest", headers=h, json={"method": "POST", "url": "/login", "client_ip": "198.51.100.77",
+                                                   "body": f"username=user{i}%40mail.com&password=pw{i}",
+                                                   "headers": {"content-type": "application/x-www-form-urlencoded"}})
+    ev = _wait(c, 1)
+    time.sleep(1.0)
+    cats = {e["category"] for e in c.get("/api/v1/web/events?limit=100").get_json()["events"]}
+    assert "Credential Stuffing" in cats
+
+
+def test_notifier_filters_dedupes_and_formats(monkeypatch) -> None:
+    from src.web import notify as nf
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example.invalid/x")
+    monkeypatch.setenv("NOTIFY_MIN_SEVERITY", "HIGH")
+    n = nf.Notifier()           # no thread started: we inspect the queue
+    ev = {"severity": "CRITICAL", "category": "SQL Injection", "client_ip": "45.33.32.156", "site_id": 1, "risk": 95.0,
+          "mitre": "T1190", "url": "/p?id=1' UNION SELECT *", "is_threat": 1, "kind": "request"}
+    assert n.submit(ev, "xyz", "US") is True
+    assert n.submit(ev, "xyz", "US") is False                           # de-duplicated
+    assert n.submit({**ev, "severity": "MEDIUM", "client_ip": "1.2.3.4"}, "xyz") is False   # below threshold
+    text, sev = n.q.get_nowait()
+    assert "[CRITICAL] SQL Injection on xyz" in text and "45.33.32.156 (US)" in text and sev == "CRITICAL"
+
+
+def test_notify_endpoints(env, monkeypatch) -> None:
+    c, _, _ = env
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    assert c.get("/api/v1/web/notify").get_json()["success"]
+    assert c.post("/api/v1/web/notify/test", json={}).status_code == 403          # CSRF header required
+    assert c.post("/api/v1/web/notify/test", json={}, headers=CSRF).status_code == 400   # nothing configured
+
+
+def test_incidents_group_and_close(env) -> None:
+    c, h, _ = env
+    ip = "45.33.32.156"
+    c.post("/api/v1/ingest", headers=h, json={"events": [
+        {"method": "GET", "url": SQLI, "client_ip": ip},
+        {"method": "GET", "url": "/search?q=%3Cscript%3Ealert(1)%3C/script%3E", "client_ip": ip},
+        {"method": "GET", "url": "/download?file=../../../../etc/passwd", "client_ip": ip},
+        {"method": "GET", "url": "/products?id=1&c=red", "client_ip": "8.8.4.4"}]})
+    _wait(c, 3)
+    time.sleep(0.5)
+    incs = c.get("/api/v1/web/incidents").get_json()["incidents"]
+    mine = [i for i in incs if i["client_ip"] == ip]
+    assert len(mine) == 1 and mine[0]["event_count"] >= 3 and len(mine[0]["categories"]) >= 3
+    assert not [i for i in incs if i["client_ip"] == "8.8.4.4"]                      # benign source opens nothing
+    detail = c.get(f"/api/v1/web/incidents/{mine[0]['id']}").get_json()["incident"]
+    assert detail["events"] and detail["playbook"] and detail["intel"]["country"]
+    iid = mine[0]["id"]
+    assert c.patch(f"/api/v1/web/incidents/{iid}", json={"status": "resolved"}).status_code == 403
+    assert c.patch(f"/api/v1/web/incidents/{iid}", json={"status": "resolved", "note": "blocked upstream"}, headers=CSRF).status_code == 200
+    after = c.get(f"/api/v1/web/incidents/{iid}").get_json()["incident"]
+    assert after["status"] == "resolved" and all(e["status"] == "resolved" for e in after["events"])
+    # new activity after resolution opens a fresh case
+    c.post("/api/v1/ingest", headers=h, json={"method": "GET", "url": SQLI, "client_ip": ip})
+    time.sleep(1.0)
+    open_cases = c.get("/api/v1/web/incidents?status=open").get_json()["incidents"]
+    assert any(i["client_ip"] == ip and i["id"] != iid for i in open_cases)
+    assert c.get("/incidents").status_code == 200
+
+
+def test_pdf_report(env) -> None:
+    c, _, _ = env
+    sid = c.get("/api/v1/web/sites").get_json()["sites"][0]["id"]
+    c.post("/api/v1/web/test-attack", json={"site_id": sid}, headers=CSRF)
+    _wait(c, 5)
+    time.sleep(0.5)
+    r = c.get("/api/v1/web/report.pdf?hours=24")
+    assert r.status_code == 200 and r.mimetype == "application/pdf" and r.data.startswith(b"%PDF") and len(r.data) > 2000
+    assert c.get("/api/v1/web/report.pdf?hours=abc").status_code == 400

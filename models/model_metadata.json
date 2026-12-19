@@ -1,12 +1,12 @@
 {
   "version": "2.0.0",
-  "trained_at": "2026-12-13T04:47:55.559496+00:00",
-  "dataset_source": "local:KDDTrain+.txt",
+  "trained_at": "2026-12-19T09:14:24.399496+00:00",
+  "dataset_source": "nsl-kdd-downloaded",
   "train_rows": 100765,
   "val_rows": 25192,
   "test_rows": 22544,
   "transformed_feature_count": 131,
-  "optimal_threshold": 0.49,
+  "optimal_threshold": 0.5,
   "category_macro_f1": 0.9301,
   "validation_benchmarks": {
     "random_forest": {
@@ -23,7 +23,7 @@
         "tp": 11710
       },
       "threshold": 0.5,
-      "train_seconds": 7.72
+      "train_seconds": 12.07
     },
     "hist_gb": {
       "accuracy": 0.9994,
@@ -39,23 +39,23 @@
         "tp": 11715
       },
       "threshold": 0.5,
-      "train_seconds": 12.88
+      "train_seconds": 19.6
     },
     "xgboost": {
-      "accuracy": 0.9994,
-      "precision": 0.9994,
+      "accuracy": 0.9993,
+      "precision": 0.9992,
       "recall": 0.9992,
-      "f1": 0.9993,
+      "f1": 0.9992,
       "roc_auc": 1.0,
       "pr_auc": 1.0,
       "confusion_matrix": {
-        "tn": 13461,
-        "fp": 7,
+        "tn": 13459,
+        "fp": 9,
         "fn": 9,
         "tp": 11715
       },
       "threshold": 0.5,
-      "train_seconds": 4.2
+      "train_seconds": 4.57
     },
     "lightgbm": {
       "accuracy": 0.9995,
@@ -71,7 +71,7 @@
         "tp": 11715
       },
       "threshold": 0.5,
-      "train_seconds": 2.73
+      "train_seconds": 2.79
     },
     "ensemble": {
       "accuracy": 0.9996,
@@ -86,8 +86,8 @@
         "fn": 8,
         "tp": 11716
       },
-      "threshold": 0.49,
-      "train_seconds": 27.53
+      "threshold": 0.5,
+      "train_seconds": 39.03
     }
   },
   "test_benchmarks": {
@@ -122,17 +122,17 @@
       "threshold": 0.5
     },
     "xgboost": {
-      "accuracy": 0.8039,
-      "precision": 0.9688,
-      "recall": 0.6773,
-      "f1": 0.7972,
-      "roc_auc": 0.9691,
-      "pr_auc": 0.9714,
+      "accuracy": 0.8059,
+      "precision": 0.9692,
+      "recall": 0.6807,
+      "f1": 0.7997,
+      "roc_auc": 0.9673,
+      "pr_auc": 0.9697,
       "confusion_matrix": {
-        "tn": 9431,
-        "fp": 280,
-        "fn": 4141,
-        "tp": 8692
+        "tn": 9433,
+        "fp": 278,
+        "fn": 4098,
+        "tp": 8735
       },
       "threshold": 0.5
     },
@@ -152,49 +152,49 @@
       "threshold": 0.5
     },
     "ensemble": {
-      "accuracy": 0.8014,
+      "accuracy": 0.8015,
       "precision": 0.9688,
-      "recall": 0.6727,
-      "f1": 0.7941,
+      "recall": 0.673,
+      "f1": 0.7942,
       "roc_auc": 0.9727,
-      "pr_auc": 0.9753,
+      "pr_auc": 0.9752,
       "confusion_matrix": {
         "tn": 9433,
         "fp": 278,
-        "fn": 4200,
-        "tp": 8633
+        "fn": 4197,
+        "tp": 8636
       },
-      "threshold": 0.49
+      "threshold": 0.5
     }
   },
   "top_global_features": [
     {
       "feature": "log_total_bytes",
-      "importance": 0.1772
+      "importance": 0.1378
     },
     {
       "feature": "service_ecr_i",
-      "importance": 0.1087
-    },
-    {
-      "feature": "service_http",
-      "importance": 0.0665
+      "importance": 0.1207
     },
     {
       "feature": "src_bytes",
-      "importance": 0.0538
+      "importance": 0.0753
+    },
+    {
+      "feature": "service_http",
+      "importance": 0.0646
     },
     {
       "feature": "byte_ratio",
-      "importance": 0.0407
+      "importance": 0.042
     },
     {
       "feature": "dst_host_srv_count",
-      "importance": 0.0318
+      "importance": 0.0323
     },
     {
-      "feature": "num_compromised",
-      "importance": 0.0265
+      "feature": "dst_host_same_srv_rate",
+      "importance": 0.026
     },
     {
       "feature": "hot",
@@ -202,15 +202,15 @@
     },
     {
       "feature": "dst_host_count",
-      "importance": 0.0253
-    },
-    {
-      "feature": "dst_host_same_srv_rate",
-      "importance": 0.0241
+      "importance": 0.0254
     },
     {
       "feature": "dst_host_diff_srv_rate",
       "importance": 0.0225
+    },
+    {
+      "feature": "num_compromised",
+      "importance": 0.0206
     },
     {
       "feature": "dst_host_srv_diff_host_rate",
@@ -218,16 +218,16 @@
     },
     {
       "feature": "duration",
-      "importance": 0.0197
-    },
-    {
-      "feature": "log_src_bytes",
-      "importance": 0.0194
+      "importance": 0.0195
     },
     {
       "feature": "srv_mismatch_score",
-      "importance": 0.0179
+      "importance": 0.0183
+    },
+    {
+      "feature": "dst_bytes",
+      "importance": 0.0178
     }
   ],
-  "total_duration_seconds": 39.09
+  "total_duration_seconds": 168.46
 }

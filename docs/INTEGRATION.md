@@ -66,3 +66,29 @@ Mark events TP/FP and run `python -m src.web.train_web --feedback` to retrain fr
 `DETECTION_PROFILE=balanced|sensitive|strict`. A new site runs **signatures-only** until `ML_LEARNING_REQUESTS` (default 1000)
 clean requests are seen; then the ML threshold is calibrated from that site's own traffic. ML-only detections are capped at MEDIUM.
 Other knobs are in `.env.example`.
+
+
+## Detection coverage (v3.1)
+Signatures + ML + behaviour cover: SQL injection, XSS, path traversal, command injection, LDAP/XPath/XXE/SSI/template injection,
+**SSRF** (internal addresses, obfuscated IPs, cloud-metadata endpoints, out-of-band callback domains), **known CVE exploit patterns**
+(Struts/OGNL, Exchange ProxyShell, Confluence, Drupalgeddon, VPN/gateway appliances, WebLogic/JBoss, PHP-CGI, Text4Shell, Next.js middleware bypass, React Server Components),
+**open redirect**, **prototype pollution**, Log4Shell, Shellshock, web shells, scanners, **credential stuffing** (many accounts from one IP),
+brute force, **API/object-ID enumeration (BOLA)**, **scraper bots**, floods, and **honeypot hits**.
+
+### Honeypot URLs
+Set `HONEYPOT_PATHS=/admin-backup,/.internal/debug` (comma list). Add the same paths to `robots.txt` as `Disallow:` so well-behaved crawlers stay away;
+anything that requests them is a scanner and is raised as CRITICAL. The paths do not need to exist on your site.
+
+## IP intelligence and the attack map
+`python scripts/fetch_datasets.py --only intel` downloads free feeds (DB-IP country, IPsum, FireHOL level1, Tor exit list) into `data/intel/`; re-run weekly.
+Every stored alert gets a country and a reputation (`malicious` / `suspicious` / `no reports`). The Web Traffic page shows an attack-origin map, and IP details
+show the reasons. For a second opinion set `ABUSEIPDB_KEY` (free key); it is only queried when an analyst clicks "Check AbuseIPDB".
+Country-level only (no city). Addresses in the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) get *demo* countries so the test button fills the map.
+
+## Notifications
+Set any of Telegram / Slack / Discord / generic webhook (optionally HMAC-signed) / SMTP e-mail in `.env` (see `.env.example`), restart, then press **Send test alert** on Sites & Setup.
+Defaults: HIGH+ only, one message per attacker+category per 10 minutes, at most 30 per hour (extras are summarised).
+
+## Incidents and reports
+Alerts from the same source IP are grouped into an **Incident** (new case after 30 minutes of silence) with ordered attack stages, a timeline, a combined playbook and respond actions.
+Resolving an incident closes its open alerts. **Download PDF** on Web Traffic produces a 24 h / 7 d / 30 d report (summary, categories, incidents, top attackers, targeted paths).

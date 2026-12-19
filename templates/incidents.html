@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Sentinel SOC // Incidents{% endblock %}
+
+{% block content %}
+<div class="page-title-row">
+    <div>
+        <h1 class="page-title">Incidents</h1>
+        <p class="page-subtitle">Alerts from the same attacker are grouped into one case with a timeline, so analysts work cases, not single requests.</p>
+    </div>
+    <div>
+        <select id="iSite" aria-label="Site"><option value="">All sites</option>{% for s in sites if s.active %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select>
+        <select id="iStatus" aria-label="Status"><option value="">Any status</option><option value="open" selected>Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option></select>
+    </div>
+</div>
+<div class="error-banner hidden" id="iErr"></div>
+
+<section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Cases</h2><span class="muted-cell" id="iCount"></span></div>
+    <div class="table-wrap">
+        <table class="soc-table">
+            <thead><tr><th>#</th><th>Severity</th><th>Case</th><th>Source</th><th>Events</th><th>Peak risk</th><th>First seen</th><th>Last seen</th><th>Status</th></tr></thead>
+            <tbody id="incBody"><tr><td colspan="9" class="muted-cell">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</section>
+<aside id="detail" class="drawer hidden" aria-label="Incident detail"></aside>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}
