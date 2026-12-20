@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Help · AI threat detect{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1 class="page-title">How to use AI threat detect</h1>
+        <p class="page-subtitle">What to do, in order, and what each screen is for. The ticks update by themselves as you go.</p>
+    </div>
+</div>
+
+<div class="grid-2">
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Getting started in 5 steps</h2></div>
+        <div class="panel-body" id="helpMain">
+            <div class="help-step" data-step="site"><span class="n">1</span><div><h3>Connect your website</h3><p>Open <b>Sites &amp; Setup</b>, give the site a name and domain, and copy the API key. It is shown once; only a hash is stored.</p></div><a class="btn-secondary" href="{{ url_for('web.sites_page') }}">Open</a></div>
+            <div class="help-step" data-step="traffic"><span class="n">2</span><div><h3>Send it some traffic</h3><p>Copies of your requests must reach the system. Pick one: nginx <code>mirror</code>, an Apache/nginx log shipper, or the JSON ingest call from your own backend. Copy-paste snippets are on the same page. The server never sits in your request path.</p></div><a class="btn-secondary" href="{{ url_for('web.sites_page') }}">Snippets</a></div>
+            <div class="help-step" data-step="test"><span class="n">3</span><div><h3>Run a test attack</h3><p>Press <b>Send test attacks</b> on Sites &amp; Setup. A few known-bad and known-good requests go through the real pipeline, so you can see the whole chain working.</p></div><a class="btn-secondary" href="{{ url_for('web.sites_page') }}#testBtn">Try it</a></div>
+            <div class="help-step" data-step="review"><span class="n">4</span><div><h3>Review what was flagged</h3><p>Open <b>Monitor Web Traffic</b>. Click any row for the evidence, the matched rules and a response playbook. Block an attacker from the same panel.</p></div><a class="btn-secondary" href="{{ url_for('web.traffic_page') }}">Monitor</a></div>
+            <div class="help-step" data-step="teach"><span class="n">5</span><div><h3>Teach the AI</h3><p>On <b>All Requests</b>, mark a request as an attack (or as a false alarm). Marking a request the AI called clean as an attack is counted as a <b>miss</b>.</p></div><a class="btn-secondary" href="{{ url_for('web.requests_page') }}">All requests</a></div>
+        </div>
+    </section>
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">The screens</h2></div>
+        <div class="panel-body help-card-body">
+            <h3>Always visible</h3>
+            <ul>
+                <li><b>Monitor Web Traffic</b>: live threat level, charts, attack origins and the event feed.</li>
+                <li><b>Sites &amp; Setup</b>: connect sites, copy snippets, send test attacks, configure alerts.</li>
+            </ul>
+            <h3>Tools (sidebar)</h3>
+            <ul>
+                <li><b>All Requests</b>: every request, flagged ones in red; mark attacks the AI missed.</li>
+                <li><b>Incidents</b>: one attacker's steps grouped into a single case.</li>
+                <li><b>Attackers &amp; Response</b>: block IPs, copy ready-made firewall rules.</li>
+                <li><b>Flow Inspector, Triage Queue, Telemetry, TreeSHAP</b>: the network-flow (NSL-KDD) model and its explanations.</li>
+            </ul>
+            <h3>Top bar</h3>
+            <ul>
+                <li>Search (<span class="kbd-note">/</span>) jumps to All Requests. The sun/moon switches light and dark.</li>
+                <li>The circular arrow appears after you clear the screen. Press it to recall everything.</li>
+                <li>The bell and the panel icon open Notifications, Activities and Top attackers.</li>
+            </ul>
+        </div>
+    </section>
+</div>
+
+<div class="help-grid">
+    <section class="panel"><div class="panel-header"><h2 class="panel-title">When an attack is flagged</h2></div>
+        <div class="panel-body help-card-body"><ol>
+            <li>Open the row. Read <b>Why</b> and the matched signatures, then check the source's country and reputation.</li>
+            <li>Mark it: <b>Confirm attack</b> or <b>False alarm</b>.</li>
+            <li>If it is a real attacker, press <b>Block</b>. The IP joins the blocklist your server can poll, or copy the rule for nginx, Apache, iptables, ufw or Cloudflare.</li>
+            <li>Set the status (investigating, resolved) and leave a note. Incidents collect the same attacker's other steps.</li>
+        </ol></div></section>
+    <section class="panel"><div class="panel-header"><h2 class="panel-title">Teaching the AI</h2></div>
+        <div class="panel-body help-card-body">
+            <p>Every verdict you give is a label:</p>
+            <ul>
+                <li><b>Mark as attack</b> on a request the AI called <i>clean</i> = a <b>miss</b>. Counted on the Overview card "Missed by AI".</li>
+                <li><b>Confirm attack</b> on a flagged request = caught.</li>
+                <li><b>False alarm</b> on a flagged request = a false positive.</li>
+            </ul>
+            <p>To apply the labels, run <code>python -m src.web.train_web --feedback</code>. Misses get the highest training weight.</p>
+        </div></section>
+    <section class="panel"><div class="panel-header"><h2 class="panel-title">Clear vs. delete</h2></div>
+        <div class="panel-body help-card-body">
+            <p><b>Clear screen</b> only hides what you have already seen, in this browser. Nothing is deleted, reports and incidents still include it, and other analysts are not affected.</p>
+            <p>Press <b>Recall</b> (banner or the circular arrow in the top bar) to bring it all back. Old data is removed only by the retention setting (30 days by default).</p>
+        </div></section>
+    <section class="panel"><div class="panel-header"><h2 class="panel-title">Try it on the demo shop</h2></div>
+        <div class="panel-body help-card-body">
+            <p>The <code>Demo_Sites/morrow_market</code> store has no SOC code in it. To watch it from here without Docker:</p>
+            <ol>
+                <li>Start the shop: <code>python Demo_Sites/morrow_market/app.py</code> (port 8080).</li>
+                <li>Create a site here and copy its key.</li>
+                <li>Start the mirror proxy: <code>python tools/mirror_proxy.py --target http://127.0.0.1:8080 --soc {{ base_url }} --key YOUR_KEY</code></li>
+                <li>Browse the shop through <code>http://127.0.0.1:8000</code>. Try <code>/shop?q=' OR 1=1--</code> or <code>/shop?q=&lt;script&gt;alert(1)&lt;/script&gt;</code> to see them flagged.</li>
+            </ol>
+        </div></section>
+    <section class="panel"><div class="panel-header"><h2 class="panel-title">Nothing showing up?</h2></div>
+        <div class="panel-body help-card-body"><ul>
+            <li>Sites &amp; Setup lists <b>last seen</b> per site. "never" means no request has arrived yet.</li>
+            <li>A new site starts in <b>learning mode</b>: signatures only, until about 1,000 clean requests calibrate the ML score.</li>
+            <li>Did you press Clear screen? Look for the banner and press Recall.</li>
+            <li>Private/loopback addresses (127.0.0.1, 192.168.x.x) can be monitored but never added to the blocklist.</li>
+        </ul></div></section>
+</div>
+{% endblock %}

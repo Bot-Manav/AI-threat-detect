@@ -20,3 +20,6 @@ KDDTest+ contains attack variants absent from training, which is why accuracy pl
 - They are covered by unit tests with representative payloads, **not** measured on a labelled dataset (none is freely available for these classes), so recall on real-world variants is unknown.
 - Behaviour detectors (credential stuffing, enumeration, scraper) are threshold-based and unit-tested; thresholds are env-tunable (`STUFFING_USERS_PER_5MIN`, `ENUM_IDS_PER_MIN`, `SCRAPER_PATHS_PER_MIN`). Tune them on your traffic.
 - Reputation/geo come from public feeds and are only as accurate as those feeds (country-level; VPN/CDN/NAT users can appear as the provider's country).
+
+
+> Models are trained on your machine by `python -m src.deploy`, so figures can differ by a small amount from run to run (a fresh clean-folder run measured val AUC 0.9895, FPR 0.2%, recall 86.9% on the random split).

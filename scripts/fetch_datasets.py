@@ -21,8 +21,8 @@ Licences / terms (read before redistributing anything):
       - IPsum (stamparm/ipsum) ........................... Unlicense; aggregated malicious-IP list.
       - FireHOL level1 netset ............................ GPL-2.0 data; known attackers / bogons.
       - Tor exit nodes (SecOps-Institute) ................ community list.
-The raw datasets are NOT bundled in this repository; this script fetches them
-from their public mirrors so you stay on the original terms.
+Nothing here is bundled in the repository. `python -m src.deploy` calls this automatically;
+run it by hand only to refresh or to fetch one group. Data stays on the original terms.
 """
 from __future__ import annotations
 
@@ -143,44 +143,71 @@ def compile_intel() -> None:
     print(f"  compiled intel: {len(starts):,} geo ranges, {len(kept):,} listed IPs -> {out}")
 
 
+def _build_map() -> bool:
+    """World-map outline + country centroids for the attack map (Natural Earth, public domain)."""
+    if (DATA / "map" / "world.json").exists() and (DATA / "intel" / "countries.json").exists():
+        print("  = map assets (exist)")
+        return True
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import build_worldmap
+        build_worldmap.main()
+        return True
+    except Exception as exc:  # noqa: BLE001 - the map is cosmetic; never block setup on it
+        print(f"  x map assets FAILED: {exc}", file=sys.stderr)
+        return False
+
+
+def fetch(only: str | None = None, force: bool = False, quiet: bool = False) -> list[str]:
+    """Download/refresh datasets. Returns the list of files that could not be fetched."""
+    todo = [s for s in SOURCES if not only or s[0] == only]
+    manifest_path = DATA / "MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    failed: list[str] = []
+    for group, rel, urls, note in todo:
+        dest = DATA / rel
+        stale = group == "intel" and dest.exists() and time.time() - dest.stat().st_mtime > 7 * 86400
+        if dest.exists() and not force and not stale:
+            if not quiet:
+                print(f"  = {rel} (exists)")
+        else:
+            t0 = time.time()
+            src = None
+            for attempt in range(2):          # one retry: raw.githubusercontent.com occasionally drops a request
+                src = _download(urls, dest)
+                if src:
+                    break
+                time.sleep(2)
+            if not src:
+                print(f"  x {rel}  FAILED ({note})")
+                failed.append(rel)
+                continue
+            print(f"  + {rel}  {dest.stat().st_size / 1e6:.2f} MB  {time.time() - t0:.1f}s")
+        manifest[rel] = {"group": group, "note": note, "source": urls[0],
+                         "bytes": dest.stat().st_size, "sha256": _sha256(dest)}
+
+    if any(g == "intel" for g, *_ in todo) and not any(f.startswith("intel/raw/") for f in failed):
+        compile_intel()
+    if not only or only == "intel":
+        _build_map()
+    DATA.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    if not quiet:
+        print(f"\nManifest: {manifest_path}  ({len(manifest)} files, {len(failed)} failed)")
+    return failed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", choices=["flow", "web", "payloads", "intel"], help="fetch one group only")
     ap.add_argument("--force", action="store_true", help="re-download existing files")
     ap.add_argument("--list", action="store_true", help="list sources and exit")
     args = ap.parse_args()
-
-    todo = [s for s in SOURCES if not args.only or s[0] == args.only]
     if args.list:
-        for group, rel, urls, note in todo:
+        for group, rel, urls, note in [s for s in SOURCES if not args.only or s[0] == args.only]:
             print(f"[{group:8}] {rel:<52} {note}\n           {urls[0]}")
         return 0
-
-    manifest_path = DATA / "MANIFEST.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
-    failed = 0
-    for group, rel, urls, note in todo:
-        dest = DATA / rel
-        stale = group == "intel" and dest.exists() and time.time() - dest.stat().st_mtime > 7 * 86400
-        if dest.exists() and not args.force and not stale:
-            print(f"  = {rel} (exists)")
-        else:
-            t0 = time.time()
-            src = _download(urls, dest)
-            if not src:
-                print(f"  x {rel}  FAILED ({note})")
-                failed += 1
-                continue
-            print(f"  + {rel}  {dest.stat().st_size / 1e6:.2f} MB  {time.time() - t0:.1f}s")
-        manifest[rel] = {"group": group, "note": note, "source": urls[0],
-                         "bytes": dest.stat().st_size, "sha256": _sha256(dest)}
-
-    if any(g == "intel" for g, *_ in todo) and not failed:
-        compile_intel()
-    DATA.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
-    print(f"\nManifest: {manifest_path}  ({len(manifest)} files, {failed} failed)")
-    return 1 if failed else 0
+    return 1 if fetch(args.only, args.force) else 0
 
 
 if __name__ == "__main__":

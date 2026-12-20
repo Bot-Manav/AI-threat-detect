@@ -1,4 +1,4 @@
-/* Sentinel SOC: website traffic pages (traffic / attackers / sites).
+/* AI threat detect: website traffic pages (traffic / attackers / sites).
    SECURITY: every value from a monitored request is attacker-controlled. Never use innerHTML with it:
    all dynamic text goes through el()/text nodes. */
 (() => {
@@ -82,10 +82,105 @@
         setTimeout(kill, 7000);
     }
 
+    /* ======================= SHARED: request detail drawer + analyst verdicts ======================= */
+    const MARK_TEXT = {
+        fn: ["bad", "You marked this as an attack the AI missed. It is counted as a miss and will be used to retrain the model."],
+        tp: ["good", "You confirmed this attack. Counted as caught by the AI."],
+        fp: ["", "You marked this as a false alarm. It will teach the model to leave similar requests alone."],
+    };
+    function makeDetail(onChange) {
+        async function open(id) {
+            const d = $("detail"); d.classList.remove("hidden"); d.replaceChildren(el("div", { class: "panel-body", text: "Loading…" }));
+            try { render((await api(`/api/v1/web/events/${id}`)).event); } catch (e) { d.replaceChildren(el("div", { class: "panel-body error-banner", text: e.message })); }
+        }
+        function intelBlock(i, ip) {
+            const extra = el("div", { class: "muted-cell" });
+            const box = el("div", {},
+                el("div", { class: "kv" }, el("span", { text: "Country" }), el("b", { text: i.country ? `${i.country_name} (${i.country})` : "unknown" }),
+                    el("span", { text: "Reputation" }), el("b", {}, el("span", { class: `badge ${repClass(i.reputation)}`, text: i.reputation.toUpperCase() }))),
+                i.reasons.length ? el("ul", { class: "bullet-list" }, i.reasons.map((r) => el("li", { text: r }))) : null, extra);
+            api(`/api/v1/web/ip/${encodeURIComponent(ip)}`).then((j) => {
+                if (!j.abuseipdb_enabled) return;
+                extra.append(el("button", { class: "btn-secondary", type: "button", text: "Check AbuseIPDB", onclick: async () => {
+                    try { const a = (await api(`/api/v1/web/ip/${encodeURIComponent(ip)}?deep=1`)).intel.abuseipdb || {};
+                        extra.replaceChildren(a.error ? a.error : `AbuseIPDB: confidence ${a.score}% · ${a.reports} reports · ${a.isp || "?"}`); } catch (x) { extra.textContent = x.message; } } }));
+            }).catch(() => {});
+            return box;
+        }
+        const section = (title, ...kids) => el("div", {}, el("div", { class: "section-subhead", text: title }), ...kids);
+        function render(e) {
+            const d = $("detail"), r = e.request || {};
+            const flagged = !!e.is_threat;
+            const params = [...(r.query_params || []), ...(r.body_params || [])];
+            const status = el("select", { "aria-label": "Status" }, ["open", "investigating", "resolved", "false_positive"].map((s) => el("option", { value: s, text: s.replace("_", " "), ...(s === e.status ? { selected: "" } : {}) })));
+            const note = el("textarea", { rows: 3, maxlength: 2000, placeholder: "Analyst note" }); note.value = e.note || "";
+            const hours = el("select", { "aria-label": "Block duration" }, [["24", "24 hours"], ["168", "7 days"], ["720", "30 days"], ["", "Permanent"]].map(([v, t]) => el("option", { value: v, text: t })));
+            const save = async () => {
+                try { await api(`/api/v1/web/events/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: status.value, note: note.value }) }); showErr("detailErr", "Saved."); onChange(); }
+                catch (x) { showErr("detailErr", x.message); }
+            };
+            const mark = async (v) => {
+                try { await api(`/api/v1/web/events/${e.id}/mark`, { method: "POST", body: JSON.stringify({ verdict: v }) }); onChange(); document.dispatchEvent(new CustomEvent("soc-refresh-help")); open(e.id); }
+                catch (x) { showErr("detailErr", x.message); }
+            };
+            const mk = MARK_TEXT[e.feedback];
+            const verdictBox = el("div", { class: "verdict-box" },
+                mk ? el("p", {}, el("b", { text: e.feedback === "fn" ? "Missed by AI. " : e.feedback === "tp" ? "Confirmed. " : "False alarm. " }), mk[1]) :
+                    el("p", { text: flagged ? "The AI flagged this request. Was it right?" : "The AI called this request clean. If it is actually an attack, mark it: that counts as a miss." }),
+                el("div", { class: "row-gap" },
+                    !mk && flagged ? el("button", { class: "mini good", type: "button", text: "✔ Confirm attack", onclick: () => mark("attack") }) : null,
+                    !mk && !flagged ? el("button", { class: "mini bad", type: "button", text: "⚑ Mark as attack (AI missed it)", onclick: () => mark("attack") }) : null,
+                    !mk && flagged ? el("button", { class: "mini", type: "button", text: "✖ False alarm", onclick: () => mark("benign") }) : null,
+                    mk ? el("button", { class: "mini", type: "button", text: "Undo mark", onclick: () => mark("clear") }) : null));
+            const hits = (e.hits || []).map((h) => el("li", {}, el("b", { text: `${h.rule_id} `, class: "mono" }), `${h.name} `, el("span", { class: "muted-cell", text: `[${h.location}${h.param ? "/" + h.param : ""}] ` }), el("code", { class: "mono", text: trunc(h.evidence, 100) })));
+            const grams = (e.ngrams || []).map((g) => el("span", { class: "vote-chip", title: `weight ${g.weight}` }, el("span", { class: "vote-name mono", text: JSON.stringify(g.ngram) }), el("span", { class: "vote-val", text: g.weight })));
+            d.replaceChildren(
+                el("div", { class: "drawer-head" }, el("div", {}, flagged ? sevBadge(e.severity) : el("span", { class: `badge ${e.feedback === "fn" ? "badge-missed" : "badge-clean"}`, text: e.feedback === "fn" ? "MISSED BY AI" : "CLEAN" }), ` ${e.category}`), el("button", { class: "btn-secondary", type: "button", text: "Close", onclick: () => d.classList.add("hidden") })),
+                el("div", { class: "drawer-body" },
+                    el("div", { class: "error-banner hidden", id: "detailErr" }),
+                    el("p", { text: e.summary }),
+                    el("div", { class: "kv" }, el("span", { text: "Risk" }), el("b", { class: "mono", text: `${e.risk}` }), el("span", { text: "Signature" }), el("b", { class: "mono", text: `${Math.round((e.sig_score || 0) * 100)}%` }),
+                        el("span", { text: "ML score" }), el("b", { class: "mono", text: `${Math.round((e.ml_prob || 0) * 100)}%` }), el("span", { text: "Source" }), el("b", { class: "mono", text: e.client_ip || "—" }),
+                        el("span", { text: "Time" }), el("b", { text: fmtDT(e.ts) }), el("span", { text: "OWASP" }), el("b", { text: e.owasp || "—" }), el("span", { text: "MITRE" }), el("b", { class: "mono", text: e.mitre || "—" })),
+                    section("Analyst verdict", verdictBox),
+                    e.intel && !e.intel.private ? section("Source intelligence", intelBlock(e.intel, e.client_ip)) : null,
+                    section("Request (secrets redacted)", el("pre", { class: "codeblock", text: `${e.method} ${e.url}\nHost: ${e.host || ""}\n` + Object.entries(r.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n") + (params.length ? "\n\n" + params.map(([k, v]) => `${k} = ${v}`).join("\n") : "") })),
+                    hits.length ? section("Signatures matched", el("ul", { class: "bullet-list" }, hits)) : null,
+                    grams.length ? section("ML: most suspicious character patterns", el("div", { class: "votes-grid" }, grams)) : null,
+                    (e.playbook || []).length ? section("Playbook", el("ul", { class: "bullet-list" }, e.playbook.map((p) => el("li", { text: p })))) : null,
+                    section("Respond",
+                        el("div", { class: "row-gap" }, status, el("button", { class: "btn-secondary", type: "button", text: "Save status", onclick: save })), note,
+                        e.client_ip ? el("div", { class: "row-gap" }, hours, el("button", { class: "btn-primary", type: "button", text: `Block ${e.client_ip}`, onclick: async () => {
+                            try { await api("/api/v1/web/block", { method: "POST", body: JSON.stringify({ ip: e.client_ip, site_id: e.site_id, hours: hours.value || null, reason: `${e.category} (event ${e.id})` }) }); showErr("detailErr", `Added to blocklist feed.`); onChange(); }
+                            catch (x) { showErr("detailErr", x.message); } } })) : null)));
+        }
+        return { open };
+    }
+
+    /* ---- clear / recall banner, shared by Monitor and All Requests ---- */
+    function bindClear(clearBtn, recallBtn, siteSel, reload) {
+        const S = window.SOC;
+        async function paint() {
+            const b = $("clearBanner"), at = S ? S.clearedAt() : 0;
+            b.classList.toggle("hidden", !at); if (!at) return;
+            let extra = "";
+            try { const h = await api(`/api/v1/web/events/hidden?before_ts=${at}${siteSel && siteSel.value ? "&site=" + siteSel.value : ""}`); extra = ` · ${h.requests.toLocaleString()} requests (${h.flagged.toLocaleString()} flagged) hidden`; } catch { /* count is optional */ }
+            $("clearText").replaceChildren(el("b", { text: "Screen cleared" }), ` at ${fmtTime(at)}${extra}. Only newer traffic is shown. Nothing was deleted.`);
+        }
+        clearBtn.addEventListener("click", () => S.clear());
+        recallBtn.addEventListener("click", () => S.recall());
+        if (S) S.onClearChange(() => { paint(); reload(); });
+        paint();
+        return paint;
+    }
+    const since = () => (window.SOC && window.SOC.sinceParam()) || "";
+
     /* ======================= TRAFFIC PAGE ======================= */
     function initTraffic() {
-        let lastId = 0, oldestId = Infinity, paused = false, chart = null, primed = false, lastSeries = null;
+        let lastId = 0, oldestId = Infinity, paused = false, primed = false, minutes = 60;
+        const charts = {};
         const body = $("feedBody");
+        const detail = makeDetail(() => { loadInitial(); refresh(); });
         const filters = () => {
             const p = new URLSearchParams();
             if ($("fSite").value) p.set("site", $("fSite").value);
@@ -94,15 +189,17 @@
             if ($("fStatus").value) p.set("status", $("fStatus").value);
             if ($("fQ").value.trim()) p.set("q", $("fQ").value.trim());
             if ($("fThreats").checked) p.set("threats_only", "1");
+            const s = since(); if (s) p.set("since_ts", s.split("=")[1]);
             return p;
         };
         function row(e) {
-            const tr = el("tr", { class: `feed-row sev-${e.severity}${primed ? " fresh" : ""}`, tabindex: "0", "data-id": e.id });
-            const open = () => openDetail(e.id);
+            const flagged = e.is_threat || e.feedback === "fn";
+            const tr = el("tr", { class: `feed-row sev-${e.severity}${flagged ? " flagged" : ""}${primed ? " fresh" : ""}`, tabindex: "0", "data-id": e.id });
+            const open = () => detail.open(e.id);
             tr.addEventListener("click", open);
             tr.addEventListener("keydown", (k) => { if (k.key === "Enter") open(); });
             tr.append(
-                el("td", { class: "mono", text: fmtTime(e.ts) }), el("td", {}, sevBadge(e.severity)),
+                el("td", { class: "mono", text: fmtTime(e.ts) }), el("td", {}, flagged ? sevBadge(e.severity) : el("span", { class: "badge badge-clean", text: "CLEAN" })),
                 el("td", { class: "mono", text: `${Math.round(e.risk)}` }), el("td", { text: e.category }),
                 el("td", { class: "mono", text: e.client_ip || "—" }),
                 el("td", { class: "mono req-cell", title: e.url }, el("b", { text: e.method + " " }), trunc(e.url, 80)),
@@ -114,7 +211,7 @@
             lastId = 0; oldestId = Infinity; body.replaceChildren();
             const j = await api("/api/v1/web/events?limit=100&" + filters());
             j.events.forEach((e) => { body.append(row(e)); lastId = Math.max(lastId, e.id); oldestId = Math.min(oldestId, e.id); });
-            if (!j.events.length) body.append(el("tr", {}, el("td", { colspan: 8, class: "muted-cell", text: "No matching events yet." })));
+            if (!j.events.length) body.append(el("tr", {}, el("td", { colspan: 8, class: "muted-cell", text: since() ? "Nothing new since you cleared the screen." : "No matching events yet." })));
             primed = true;
         }
         async function poll() {
@@ -125,7 +222,7 @@
                     clearPlaceholder();
                     [...j.events].reverse().forEach((e) => {
                         body.prepend(row(e)); lastId = Math.max(lastId, e.id);
-                        if (e.severity === "CRITICAL" || e.severity === "HIGH") toast(e, openDetail);
+                        if (e.severity === "CRITICAL" || e.severity === "HIGH") toast(e, detail.open);
                     });
                     while (body.children.length > 400) body.lastChild.remove();
                 }
@@ -137,7 +234,7 @@
         let world = null;
         async function drawMap(origins) {
             const box = $("worldMap"); if (!box) return;
-            if (!world) { try { world = await (await fetch("/static/data/world.json")).json(); } catch (e) { return; } }
+            if (!world) { try { world = await (await fetch("/api/v1/web/map/world.json")).json(); } catch (e) { return; } }
             const proj = (lon, lat) => [(lon + 180) / 360 * world.w, (world.top - Math.max(world.bot, Math.min(world.top, lat))) / (world.top - world.bot) * world.h];
             const svg = document.createElementNS(NS, "svg");
             svg.setAttribute("viewBox", `0 0 ${world.w} ${world.h}`); svg.setAttribute("class", "map-svg"); svg.setAttribute("aria-hidden", "true");
@@ -154,12 +251,10 @@
         }
         function drawOrigins(origins) {
             const list = $("originList"); if (!list) return;
-            const rows = origins.map((o) => ({ category: `${o.name} (${o.country})`, n: o.threats }));
-            bars(list, rows.slice(0, 8), "category");
+            bars(list, origins.slice(0, 8).map((o) => ({ category: `${o.name} (${o.country})`, n: o.threats })), "category");
             $("mapNote").textContent = origins.length ? `${origins.length} countries` : "";
         }
-
-        function bars(container, items, key, label) {
+        function bars(container, items, key) {
             container.replaceChildren();
             if (!items.length) { container.append(el("div", { class: "muted-cell", text: "No data yet." })); return; }
             const max = Math.max(...items.map((i) => i.n));
@@ -168,111 +263,201 @@
                 el("span", { class: "bar-track" }, el("span", { class: "bar-fill", style: `width:${Math.max(4, (i.n / max) * 100)}%` })),
                 el("span", { class: "bar-num mono", text: i.n }))));
         }
+
+        /* ---- charts (Chart.js; colours come from the active theme) ---- */
+        const palette = () => [cssv("--c1", "#95A4FC"), cssv("--c2", "#BAEDBD"), cssv("--c3", "#1C1C1C"), cssv("--c4", "#B1E3FF"), cssv("--c5", "#A8C5DA"), cssv("--c6", "#A1E3CB")];
+        const axis = () => ({ ticks: { color: cssv("--text-muted", "#8294B0"), font: { size: 11 } }, grid: { color: cssv("--line", "#eee"), drawTicks: false }, border: { display: false } });
+        function recolor() {
+            if (charts.ts) {
+                const light = document.documentElement.getAttribute("data-theme") === "light";
+                const a = light ? cssv("--text-primary", "#1C1C1C") : cssv("--c1", "#8DA2FF"), bad = cssv("--crimson", "#C62839");
+                const d = charts.ts.data.datasets;
+                d[0].borderColor = a; d[1].borderColor = bad;
+                const g = charts.ts.ctx.createLinearGradient(0, 0, 0, 240); g.addColorStop(0, a + "22"); g.addColorStop(1, a + "00"); d[0].backgroundColor = g;
+                ["x", "y"].forEach((k) => { Object.assign(charts.ts.options.scales[k], axis(), { display: true }); charts.ts.options.scales[k].grid.display = k === "y"; });
+                charts.ts.update("none");
+            }
+            if (charts.sev) { charts.sev.options.scales.x.ticks.color = cssv("--text-muted"); charts.sev.options.scales.y.ticks.color = cssv("--text-muted"); charts.sev.options.scales.y.grid.color = cssv("--line"); charts.sev.update("none"); }
+            if (charts.loc) { charts.loc.data.datasets[0].backgroundColor = locColors(charts.loc.data.labels.length); charts.loc.data.datasets[0].borderColor = cssv("--panel", "#fff"); charts.loc.update("none"); }
+        }
+        const locColors = (n) => { const p = palette(); return Array.from({ length: n }, (_, i) => p[i % p.length]); };
+        window.addEventListener("soc-theme", () => setTimeout(recolor, 30));
+        function drawTs(series) {
+            if (!window.Chart || !$("tsChart")) return;
+            const labels = series.map((s) => fmtTime(s.t).slice(0, 5)), ds = [series.map((s) => s.total), series.map((s) => s.flagged)];
+            if (!charts.ts) {
+                charts.ts = new Chart($("tsChart"), { type: "line", data: { labels, datasets: [
+                    { label: "All requests", data: ds[0], fill: true, tension: .4, pointRadius: 0, borderWidth: 1.6 },
+                    { label: "Flagged", data: ds[1], fill: false, tension: .4, pointRadius: 0, borderWidth: 1.6, borderDash: [4, 4] }] },
+                    options: { responsive: true, maintainAspectRatio: false, animation: { duration: reduceMotion ? 0 : 700 }, interaction: { mode: "index", intersect: false },
+                        plugins: { legend: { display: false }, tooltip: { padding: 10, cornerRadius: 8 } },
+                        scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: true, ticks: { precision: 0, maxTicksLimit: 5 } } } } });
+                recolor();
+            } else { charts.ts.data.labels = labels; charts.ts.data.datasets[0].data = ds[0]; charts.ts.data.datasets[1].data = ds[1]; charts.ts.update(); }
+        }
+        function drawSev(sev) {
+            if (!window.Chart || !$("sevChart")) return;
+            const names = ["CRITICAL", "HIGH", "MEDIUM", "LOW"], vals = names.map((n) => sev[n] || 0);
+            const cols = [cssv("--crimson"), cssv("--orange"), cssv("--c1"), cssv("--c4")];
+            if (!charts.sev) {
+                charts.sev = new Chart($("sevChart"), { type: "bar", data: { labels: names.map((n) => n[0] + n.slice(1).toLowerCase()), datasets: [{ data: vals, backgroundColor: cols, borderRadius: 8, borderSkipped: false, maxBarThickness: 44 }] },
+                    options: { responsive: true, maintainAspectRatio: false, animation: { duration: reduceMotion ? 0 : 700 }, plugins: { legend: { display: false }, tooltip: { padding: 10, cornerRadius: 8 } },
+                        scales: { x: { grid: { display: false }, border: { display: false }, ticks: { color: cssv("--text-muted") } }, y: { beginAtZero: true, border: { display: false }, grid: { color: cssv("--line") }, ticks: { precision: 0, maxTicksLimit: 5, color: cssv("--text-muted") } } } } });
+            } else { charts.sev.data.datasets[0].data = vals; charts.sev.data.datasets[0].backgroundColor = cols; charts.sev.update(); }
+        }
+        function drawLoc(origins) {
+            const leg = $("locLegend"); if (!leg) return;
+            const top = origins.slice(0, 5), rest = origins.slice(5).reduce((n, o) => n + o.threats, 0);
+            const items = top.map((o) => ({ name: o.name, n: o.threats })); if (rest) items.push({ name: "Other", n: rest });
+            const total = items.reduce((n, i) => n + i.n, 0), cols = locColors(Math.max(1, items.length));
+            leg.replaceChildren();
+            if (!items.length) leg.append(el("li", { class: "muted-cell", text: "No attacks with a known country yet." }));
+            items.forEach((i, k) => leg.append(el("li", {}, el("i", { style: `background:${cols[k]}` }), el("span", { text: i.name }), el("b", { text: `${Math.round((i.n / total) * 1000) / 10}%` }))));
+            if (!window.Chart || !$("locChart")) return;
+            const labels = items.length ? items.map((i) => i.name) : ["none"], data = items.length ? items.map((i) => i.n) : [1];
+            const colors = items.length ? cols : [cssv("--bg-elevated")];
+            if (!charts.loc) {
+                charts.loc = new Chart($("locChart"), { type: "doughnut", data: { labels, datasets: [{ data, backgroundColor: colors, borderColor: cssv("--panel"), borderWidth: 3, hoverOffset: 4 }] },
+                    options: { responsive: true, maintainAspectRatio: false, cutout: "62%", animation: { duration: reduceMotion ? 0 : 700 }, plugins: { legend: { display: false }, tooltip: { enabled: items.length > 0 } } } });
+            } else { charts.loc.data.labels = labels; charts.loc.data.datasets[0].data = data; charts.loc.data.datasets[0].backgroundColor = colors; charts.loc.options.plugins.tooltip.enabled = items.length > 0; charts.loc.update(); }
+        }
         async function refresh() {
             try {
-                const q = $("fSite").value ? "?site=" + $("fSite").value : "";
-                const j = await api("/api/v1/web/overview" + q);
-                const k = j.kpi;
-                countTo($("kRpm"), k.rpm); $("kReq24").textContent = `${k.requests_24h.toLocaleString()} in 24h`;
+                const q = new URLSearchParams({ minutes }); if ($("fSite").value) q.set("site", $("fSite").value);
+                const s = since(); if (s) q.set("since_ts", s.split("=")[1]);
+                const j = await api("/api/v1/web/overview?" + q);
+                const k = j.kpi, win = s ? "since clear" : "in 24h";
+                countTo($("kRpm"), k.rpm); $("kReq24").textContent = `${k.requests_24h.toLocaleString()} ${win}`;
                 countTo($("kThreats"), k.threats_24h); $("kHigh").textContent = k.high_24h; countTo($("kOpen"), k.open_threats);
                 countTo($("kAttackers"), k.attackers_24h); $("kBlocked").textContent = k.blocked_ips;
                 paintGauge(k.threats_24h, k.high_24h);
-                lastSeries = j.series;
                 if ($("spA")) { spark($("spA"), [j.series.map((x) => x.total)], ["s-a"]); spark($("spB"), [j.series.map((x) => x.flagged)], ["s-b"]); }
-                const p = j.pipeline; $("kQueue").textContent = `${p.queue_depth}`; $("kPipe").textContent = `queue / ${p.avg_score_ms} ms per req${p.dropped ? " / " + p.dropped + " dropped" : ""}`;
-                bars($("catBars"), j.categories, "category"); bars($("pathList"), j.top_paths, "path");
+                const p = j.pipeline; $("livePill").title = `queue ${p.queue_depth} · ${p.avg_score_ms} ms per request${p.dropped ? " · " + p.dropped + " dropped" : ""}`;
+                bars($("catBars"), j.categories.slice(0, 6), "category"); bars($("pathList"), j.top_paths.slice(0, 5), "path");
                 const cn = j.country_names || {};
                 const origins = (j.origins || []).map((o) => ({ ...o, name: (cn[o.country] || {}).name || o.country, lat: (cn[o.country] || {}).lat, lon: (cn[o.country] || {}).lon }));
-                drawMap(origins); drawOrigins(origins);
-                if (window.Chart) {
-                    const labels = j.series.map((s) => fmtTime(s.t).slice(0, 5));
-                    const ds = [j.series.map((s) => s.total), j.series.map((s) => s.flagged)];
-                    if (!chart) {
-                        chart = new Chart($("tsChart"), { type: "line", data: { labels, datasets: [
-                            { label: "Requests", data: ds[0], fill: true, tension: .35, pointRadius: 0, borderWidth: 2 },
-                            { label: "Flagged", data: ds[1], fill: true, tension: .35, pointRadius: 0, borderWidth: 2 }] },
-                            options: { responsive: true, maintainAspectRatio: false, animation: { duration: reduceMotion ? 0 : 700 }, interaction: { mode: "index", intersect: false },
-                                plugins: { legend: { labels: {} } }, scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: true, ticks: { precision: 0 } } } } });
-                        const recolor = () => {
-                            const info = cssv("--info", "#4DA3FF"), bad = cssv("--crimson", "#FF4D5E"), txt = cssv("--text-muted", "#8294B0"), grid = cssv("--border-subtle", "#22304A");
-                            const d = chart.data.datasets;
-                            d[0].borderColor = info; d[0].backgroundColor = info + "22"; d[1].borderColor = bad; d[1].backgroundColor = bad + "33";
-                            chart.options.plugins.legend.labels.color = cssv("--text-secondary", "#A5B3CB");
-                            ["x", "y"].forEach((a) => { chart.options.scales[a].ticks.color = txt; chart.options.scales[a].grid.color = grid; });
-                            chart.update("none");
-                        };
-                        recolor(); window.addEventListener("soc-theme", () => setTimeout(recolor, 30));
-                    } else { chart.data.labels = labels; chart.data.datasets[0].data = ds[0]; chart.data.datasets[1].data = ds[1]; chart.update(); }
-                }
+                drawMap(origins); drawOrigins(origins); drawLoc(origins); drawSev(j.severity || {}); drawTs(j.series);
             } catch { /* transient */ }
-        }
-        /* ---- detail drawer ---- */
-        async function openDetail(id) {
-            const d = $("detail"); d.classList.remove("hidden"); d.replaceChildren(el("div", { class: "panel-body", text: "Loading…" }));
-            try { renderDetail((await api(`/api/v1/web/events/${id}`)).event); } catch (e) { d.replaceChildren(el("div", { class: "panel-body error-banner", text: e.message })); }
-        }
-        function intelBlock(i, ip) {
-            const extra = el("div", { class: "muted-cell" });
-            const box = el("div", {},
-                el("div", { class: "kv" }, el("span", { text: "Country" }), el("b", { text: i.country ? `${i.country_name} (${i.country})` : "unknown" }),
-                    el("span", { text: "Reputation" }), el("b", {}, el("span", { class: `badge ${repClass(i.reputation)}`, text: i.reputation.toUpperCase() }))),
-                i.reasons.length ? el("ul", { class: "bullet-list" }, i.reasons.map((r) => el("li", { text: r }))) : null, extra);
-            api(`/api/v1/web/ip/${encodeURIComponent(ip)}`).then((j) => {
-                if (!j.abuseipdb_enabled) return;
-                extra.append(el("button", { class: "btn-secondary", type: "button", text: "Check AbuseIPDB", onclick: async () => {
-                    try { const a = (await api(`/api/v1/web/ip/${encodeURIComponent(ip)}?deep=1`)).intel.abuseipdb || {};
-                        extra.replaceChildren(a.error ? a.error : `AbuseIPDB: confidence ${a.score}% · ${a.reports} reports · ${a.isp || "?"}`); } catch (x) { extra.textContent = x.message; } } }));
-            }).catch(() => {});
-            return box;
-        }
-        function section(title, ...kids) { return el("div", {}, el("div", { class: "section-subhead", text: title }), ...kids); }
-        function renderDetail(e) {
-            const d = $("detail"), r = e.request || {};
-            const params = [...(r.query_params || []), ...(r.body_params || [])];
-            const status = el("select", { "aria-label": "Status" }, ["open", "investigating", "resolved", "false_positive"].map((s) => el("option", { value: s, text: s.replace("_", " "), ...(s === e.status ? { selected: "" } : {}) })));
-            const note = el("textarea", { rows: 3, maxlength: 2000, placeholder: "Analyst note" }); note.value = e.note || "";
-            const hours = el("select", { "aria-label": "Block duration" }, [["24", "24 hours"], ["168", "7 days"], ["720", "30 days"], ["", "Permanent"]].map(([v, t]) => el("option", { value: v, text: t })));
-            const save = async (extra = {}) => {
-                try { await api(`/api/v1/web/events/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: status.value, note: note.value, ...extra }) }); refresh(); loadInitial(); }
-                catch (x) { showErr("detailErr", x.message); }
-            };
-            const hits = (e.hits || []).map((h) => el("li", {}, el("b", { text: `${h.rule_id} `, class: "mono" }), `${h.name} `, el("span", { class: "muted-cell", text: `[${h.location}${h.param ? "/" + h.param : ""}] ` }), el("code", { class: "mono", text: trunc(h.evidence, 100) })));
-            const grams = (e.ngrams || []).map((g) => el("span", { class: "vote-chip", title: `weight ${g.weight}` }, el("span", { class: "vote-name mono", text: JSON.stringify(g.ngram) }), el("span", { class: "vote-val", text: g.weight })));
-            d.replaceChildren(
-                el("div", { class: "drawer-head" }, el("div", {}, sevBadge(e.severity), ` ${e.category}`), el("button", { class: "btn-secondary", type: "button", text: "Close", onclick: () => d.classList.add("hidden") })),
-                el("div", { class: "drawer-body" },
-                    el("div", { class: "error-banner hidden", id: "detailErr" }),
-                    el("p", { text: e.summary }),
-                    el("div", { class: "kv" }, el("span", { text: "Risk" }), el("b", { class: "mono", text: `${e.risk}` }), el("span", { text: "Signature" }), el("b", { class: "mono", text: `${Math.round((e.sig_score || 0) * 100)}%` }),
-                        el("span", { text: "ML score" }), el("b", { class: "mono", text: `${Math.round((e.ml_prob || 0) * 100)}%` }), el("span", { text: "Source" }), el("b", { class: "mono", text: e.client_ip || "—" }),
-                        el("span", { text: "Time" }), el("b", { text: fmtDT(e.ts) }), el("span", { text: "OWASP" }), el("b", { text: e.owasp || "—" }), el("span", { text: "MITRE" }), el("b", { class: "mono", text: e.mitre || "—" })),
-                    e.intel && !e.intel.private ? section("Source intelligence", intelBlock(e.intel, e.client_ip)) : null,
-                    section("Request (secrets redacted)", el("pre", { class: "codeblock", text: `${e.method} ${e.url}\nHost: ${e.host || ""}\n` + Object.entries(r.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n") + (params.length ? "\n\n" + params.map(([k, v]) => `${k} = ${v}`).join("\n") : "") })),
-                    hits.length ? section("Signatures matched", el("ul", { class: "bullet-list" }, hits)) : null,
-                    grams.length ? section("ML: most suspicious character patterns", el("div", { class: "votes-grid" }, grams)) : null,
-                    (e.playbook || []).length ? section("Playbook", el("ul", { class: "bullet-list" }, e.playbook.map((p) => el("li", { text: p })))) : null,
-                    section("Respond",
-                        el("div", { class: "row-gap" }, status, el("button", { class: "btn-secondary", type: "button", text: "Save status", onclick: () => save() })),
-                        note,
-                        el("div", { class: "row-gap" },
-                            el("button", { class: "btn-secondary", type: "button", text: "✔ True positive", onclick: () => save({ feedback: "tp" }) }),
-                            el("button", { class: "btn-secondary", type: "button", text: "✖ False positive", onclick: () => { status.value = "false_positive"; save({ feedback: "fp" }); } })),
-                        e.client_ip ? el("div", { class: "row-gap" }, hours, el("button", { class: "btn-primary", type: "button", text: `Block ${e.client_ip}`, onclick: async () => {
-                            try { await api("/api/v1/web/block", { method: "POST", body: JSON.stringify({ ip: e.client_ip, site_id: e.site_id, hours: hours.value || null, reason: `${e.category} (event ${e.id})` }) }); showErr("detailErr", `Added to blocklist feed.`); refresh(); }
-                            catch (x) { showErr("detailErr", x.message); } } })) : null)));
+            try {
+                const st = (await api("/api/v1/web/ai-stats" + ($("fSite").value ? "?site=" + $("fSite").value : ""))).stats;
+                countTo($("kMissed"), st.missed); $("kCaught").textContent = st.caught; $("kFalse").textContent = st.false_alarms;
+                $("kMissRate").textContent = st.miss_rate === null ? "no reviews yet" : `${Math.round(st.miss_rate * 100)}% of confirmed attacks were missed`;
+            } catch { /* ignore */ }
         }
         const repLink = () => { const q = new URLSearchParams({ hours: $("rHours").value }); if ($("fSite").value) q.set("site", $("fSite").value); $("rLink").href = "/api/v1/web/report.pdf?" + q; };
         ["rHours", "fSite"].forEach((id) => $(id).addEventListener("change", repLink));
-        ["fSite", "fSev", "fCat", "fStatus", "fThreats"].forEach((id) => $(id).addEventListener("change", () => { loadInitial(); refresh(); }));
+        ["fSite", "fSev", "fCat", "fStatus", "fThreats"].forEach((id) => $(id).addEventListener("change", () => { loadInitial(); refresh(); paintBanner(); }));
         let t; $("fQ").addEventListener("input", () => { clearTimeout(t); t = setTimeout(loadInitial, 300); });
         $("fPause").addEventListener("click", (ev) => { paused = !paused; ev.target.textContent = paused ? "Resume" : "Pause"; });
+        $("winTabs").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+            minutes = Number(b.dataset.min); $("winTabs").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+            if (charts.ts) { charts.ts.data.labels = []; } refresh();
+        }));
         $("loadMore").addEventListener("click", async () => {
             if (!isFinite(oldestId)) return;
             const j = await api(`/api/v1/web/events?limit=100&before_id=${oldestId}&` + filters());
             j.events.forEach((e) => { body.append(row(e)); oldestId = Math.min(oldestId, e.id); });
         });
+        const paintBanner = bindClear($("fClear"), $("fRecall"), $("fSite"), () => { loadInitial(); refresh(); });
         loadInitial().then(poll); refresh();
         setInterval(poll, 2000); setInterval(refresh, 5000);
+    }
+
+    /* ======================= ALL REQUESTS PAGE ======================= */
+    function initRequests() {
+        let lastId = 0, oldestId = Infinity, paused = false, primed = false, verdict = "";
+        const body = $("reqBody"), shown = new Map();      // id -> event, for counters and CSV export
+        const detail = makeDetail(() => { reloadRows(); loadStats(); });
+        const params = new URLSearchParams(location.search);
+        if (params.get("q")) $("rQ").value = params.get("q").slice(0, 100);
+        if (["flagged", "clean", "missed", "reviewed"].includes(params.get("verdict"))) verdict = params.get("verdict");
+        $("vSeg").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.v === verdict));
+        const filters = () => {
+            const p = new URLSearchParams({ kind: "request" });
+            if ($("rSite").value) p.set("site", $("rSite").value);
+            if (verdict) p.set("verdict", verdict);
+            if ($("rCat").value) p.set("category", $("rCat").value);
+            if ($("rQ").value.trim()) p.set("q", $("rQ").value.trim());
+            const s = since(); if (s) p.set("since_ts", s.split("=")[1]);
+            return p;
+        };
+        const isFlagged = (e) => !!e.is_threat || e.feedback === "fn";
+        function counters() {
+            let f = 0, c = 0; shown.forEach((e) => { if (isFlagged(e)) f++; else c++; });
+            $("qTotal").textContent = shown.size.toLocaleString(); $("qFlagged").textContent = f.toLocaleString(); $("qClean").textContent = c.toLocaleString();
+        }
+        async function loadStats() {
+            try {
+                const st = (await api("/api/v1/web/ai-stats" + ($("rSite").value ? "?site=" + $("rSite").value : ""))).stats;
+                $("qMissed").textContent = st.missed;
+                $("qMissMeta").textContent = st.reviewed ? `${st.caught} caught · ${st.false_alarms} false alarms reviewed` : "analyst-marked attacks";
+            } catch { /* ignore */ }
+        }
+        async function doMark(e, v, tr) {
+            try {
+                const r = await api(`/api/v1/web/events/${e.id}/mark`, { method: "POST", body: JSON.stringify({ verdict: v }) });
+                e.feedback = r.feedback; shown.set(e.id, e); tr.replaceWith(row(e, false)); counters(); loadStats();
+                toast({ severity: "HIGH", category: r.feedback === "fn" ? "Marked as a miss" : r.feedback === "tp" ? "Attack confirmed" : r.feedback === "fp" ? "Marked as false alarm" : "Mark cleared", client_ip: e.client_ip, url: e.url }, detail.open);
+                document.dispatchEvent(new CustomEvent("soc-refresh-help"));
+            } catch (x) { showErr("rErr", x.message); }
+        }
+        function row(e, fresh) {
+            const flagged = isFlagged(e), fb = e.feedback;
+            const tr = el("tr", { class: `feed-row sev-${e.severity}${flagged ? " flagged" : ""}${fresh && primed ? " fresh" : ""}`, tabindex: "0", "data-id": e.id });
+            const open = () => detail.open(e.id);
+            tr.addEventListener("click", open); tr.addEventListener("keydown", (k) => { if (k.key === "Enter" && k.target === tr) open(); });
+            const btn = (cls, text, v, tip) => el("button", { class: `mini ${cls}`, type: "button", text, title: tip, onclick: (ev) => { ev.stopPropagation(); doMark(e, v, tr); } });
+            const actions = !fb ? (flagged ? [btn("good", "Confirm", "attack", "Yes, this is an attack"), btn("", "False alarm", "benign", "Not an attack")]
+                : [btn("bad", "Mark as attack", "attack", "The AI missed this: counts as a miss")]) : [btn("", "Undo", "clear", "Remove my mark")];
+            const verdictCell = fb === "fn" ? el("span", { class: "badge badge-missed", text: "MISSED BY AI" }) : e.is_threat ? sevBadge(e.severity) : el("span", { class: "badge badge-clean", text: "CLEAN" });
+            const analyst = fb ? el("span", { class: `badge badge-${fb === "fn" ? "missed" : fb}`, text: { fn: "attack (marked)", tp: "confirmed", fp: "false alarm" }[fb] }) : "";
+            const ccode = e.country ? ` ${e.country}` : "";
+            tr.append(el("td", { class: "mono", title: fmtDT(e.ts), text: fmtTime(e.ts) }), el("td", {}, verdictCell), el("td", { class: "mono", text: `${Math.round(e.risk)}` }),
+                el("td", { class: "mono", text: e.method }), el("td", { class: "mono req-cell", title: e.url, text: trunc(e.kind === "behavior" ? e.summary : e.url, 90) }),
+                el("td", { class: "mono", text: (e.client_ip || "—") + ccode }), el("td", { class: "mono", text: e.status_code || "—" }), el("td", {}, analyst), el("td", {}, el("div", { class: "row-actions" }, actions)));
+            return tr;
+        }
+        function put(e, mode) { shown.set(e.id, e); const tr = row(e, mode === "new"); if (mode === "old") body.append(tr); else body.prepend(tr); }
+        async function reloadRows() {
+            lastId = 0; oldestId = Infinity; body.replaceChildren(); shown.clear();
+            const j = await api("/api/v1/web/events?limit=100&" + filters());
+            j.events.forEach((e) => { put(e, "old"); lastId = Math.max(lastId, e.id); oldestId = Math.min(oldestId, e.id); });
+            if (!j.events.length) body.append(el("tr", {}, el("td", { colspan: 9, class: "muted-cell", text: since() ? "Nothing new since you cleared the screen." : "No requests match. Connect a site and send it traffic." })));
+            primed = true; counters();
+        }
+        async function poll() {
+            if (paused) return;
+            try {
+                const j = await api(`/api/v1/web/events?limit=200&since_id=${lastId}&` + filters());
+                if (j.events.length) {
+                    const ph = body.querySelector(".muted-cell"); if (ph) ph.closest("tr").remove();
+                    [...j.events].reverse().forEach((e) => { put(e, "new"); lastId = Math.max(lastId, e.id); });
+                    while (body.children.length > 500) { const last = body.lastChild; shown.delete(Number(last.dataset.id)); last.remove(); }
+                    counters();
+                }
+                $("livePill").classList.remove("offline"); $("liveText").textContent = "live";
+            } catch { $("livePill").classList.add("offline"); $("liveText").textContent = "disconnected"; }
+        }
+        $("vSeg").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { verdict = b.dataset.v; $("vSeg").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b)); reloadRows(); }));
+        ["rSite", "rCat"].forEach((id) => $(id).addEventListener("change", () => { reloadRows(); loadStats(); paintBanner(); }));
+        let t; $("rQ").addEventListener("input", () => { clearTimeout(t); t = setTimeout(reloadRows, 300); });
+        $("rPause").addEventListener("click", (ev) => { paused = !paused; ev.target.textContent = paused ? "Resume" : "Pause"; });
+        $("rMore").addEventListener("click", async () => {
+            if (!isFinite(oldestId)) return;
+            const j = await api(`/api/v1/web/events?limit=100&before_id=${oldestId}&` + filters());
+            j.events.forEach((e) => { put(e, "old"); oldestId = Math.min(oldestId, e.id); }); counters();
+        });
+        $("rCsv").addEventListener("click", () => {
+            // Request data is attacker-controlled: neutralise spreadsheet formulas (=, +, -, @, tab, CR) before export.
+            const cell = (v) => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+            const head = ["time", "verdict", "risk", "method", "url", "client_ip", "country", "http_status", "category", "analyst_mark"];
+            const lines = [head.join(",")];
+            [...shown.values()].sort((a, b) => b.id - a.id).forEach((e) => lines.push([new Date(e.ts * 1000).toISOString(), isFlagged(e) ? (e.feedback === "fn" ? "missed_by_ai" : e.severity) : "clean", e.risk, e.method, e.url, e.client_ip, e.country, e.status_code, e.category, e.feedback || ""].map(cell).join(",")));
+            const a = el("a", { href: URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" })), download: "requests.csv" }); document.body.append(a); a.click(); a.remove();
+        });
+        const paintBanner = bindClear($("rClear"), $("rRecall"), $("rSite"), () => reloadRows());
+        reloadRows().then(() => { const o = Number(params.get("open")); if (o) detail.open(o); });
+        loadStats(); setInterval(poll, 2000); setInterval(loadStats, 10000);
     }
 
     /* ======================= ATTACKERS PAGE ======================= */
@@ -406,7 +591,7 @@
         document.querySelectorAll("[data-snip]").forEach((b) => b.addEventListener("click", () => { active = b.dataset.snip; document.querySelectorAll("[data-snip]").forEach((x) => x.classList.toggle("active", x === b)); paint(); }));
         $("testBtn").addEventListener("click", async () => {
             const sid = Number($("testSite").value); if (!sid) return showErr("sErr", "Create a site first.");
-            try { const j = await api("/api/v1/web/test-attack", { method: "POST", body: JSON.stringify({ site_id: sid }) }); $("testMsg").textContent = `Sent ${j.submitted} requests. Open Web Traffic to see them.`; loadSites(); }
+            try { const j = await api("/api/v1/web/test-attack", { method: "POST", body: JSON.stringify({ site_id: sid }) }); $("testMsg").textContent = `Sent ${j.submitted} requests. Open Web Traffic to see them.`; try { localStorage.setItem("soc-did-test", "1"); } catch (e) { /* ignore */ } document.dispatchEvent(new CustomEvent("soc-refresh-help")); loadSites(); }
             catch (x) { showErr("sErr", x.message); }
         });
         loadSites().then(loadSnips);
@@ -414,6 +599,7 @@
 
     document.addEventListener("DOMContentLoaded", () => {
         if ($("feedBody")) initTraffic();
+        if ($("reqBody")) initRequests();
         if ($("atkBody")) initAttackers();
         if ($("incBody")) initIncidents();
         if ($("siteForm")) initSites();

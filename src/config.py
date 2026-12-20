@@ -48,7 +48,8 @@ class Settings:
     # --- website traffic monitoring ---
     detection_profile: str = os.environ.get("DETECTION_PROFILE", "balanced").lower()   # balanced | sensitive | strict
     ingest_queue_size: int = int(os.environ.get("INGEST_QUEUE_SIZE", "50000"))
-    store_benign_rate: float = float(os.environ.get("STORE_BENIGN_RATE", "0.05"))        # share of clean requests kept for the live feed
+    store_benign_rate: float = float(os.environ.get("STORE_BENIGN_RATE", "1.0"))         # share of clean requests kept (1.0 = every request is listed under All Requests)
+    max_benign_rows: int = int(os.environ.get("MAX_BENIGN_ROWS", "200000"))             # oldest clean, unreviewed requests are trimmed beyond this
     retention_days: int = int(os.environ.get("RETENTION_DAYS", "30"))
     dashboard_password: str = os.environ.get("DASHBOARD_PASSWORD", "")                  # empty = no login (default)
     brute_force_per_min: int = int(os.environ.get("BRUTE_FORCE_PER_MIN", "10"))

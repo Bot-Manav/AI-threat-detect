@@ -157,6 +157,10 @@ class IngestPipeline:
             notifier.submit(r, names.get(r["site_id"], "site"), r.get("country"))
         sw.bump_minutes(minutes)
         sw.link_incidents()
+        self._since_trim = getattr(self, "_since_trim", 0) + len(rows)
+        if self._since_trim >= 2000:
+            self._since_trim = 0
+            sw.trim_benign(settings.max_benign_rows)
         self._maybe_calibrate(batch, det)
         self.processed += len(batch)
         ms = (time.perf_counter() - t0) * 1000 / max(len(batch), 1)

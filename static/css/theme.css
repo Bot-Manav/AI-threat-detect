@@ -1,4 +1,4 @@
-/* Sentinel theme layer: dark "threat-intel" (default) + light. Loaded after soc.css. */
+/* AI threat detect theme layer: dark "threat-intel" (default) + light. Loaded after soc.css. */
 :root {
     color-scheme: dark;
     --bg-canvas: #0B1220;
@@ -28,26 +28,34 @@
     --shadow-card: 0 1px 0 rgba(255,255,255,.03) inset, 0 8px 24px -12px rgba(0,0,0,.6);
     --shadow-lift: 0 14px 32px -14px rgba(0,0,0,.75);
     --glow: 0 0 0 1px rgba(255,77,94,.35), 0 0 18px rgba(255,77,94,.25);
+    --panel: #121B2E;
+    --card-a: rgba(77, 163, 255, 0.14);
+    --card-b: rgba(255, 255, 255, 0.06);
+    --line: #1C2840;
+    --side-bg: #0E1628;
+    --side-active: rgba(255, 255, 255, 0.07);
+    --on-accent: #1A0E02;
+    --c1: #8DA2FF; --c2: #6EE7B7; --c3: #E6ECF5; --c4: #7DD3FC; --c5: #A5B4C8; --c6: #5EEAD4;
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --ease: cubic-bezier(.2, .7, .2, 1);
 }
 
 :root[data-theme="light"] {
     color-scheme: light;
-    --bg-canvas: #F4F6FA;
+    --bg-canvas: #FFFFFF;
     --bg-surface: #FFFFFF;
-    --bg-elevated: #EEF2F9;
-    --bg-input: #FFFFFF;
-    --border-subtle: #DDE3EE;
-    --border-strong: #C3CDDF;
-    --text-primary: #0F1B2D;
-    --text-secondary: #3F4F68;
-    --text-muted: #5B6B84;
-    --accent: #2563EB;
-    --accent-text: #1D4FD0;
-    --accent-dim: rgba(37, 99, 235, 0.10);
-    --accent-line: rgba(37, 99, 235, 0.35);
-    --info: #1D6FD8;
+    --bg-elevated: #F1F4F9;
+    --bg-input: #F7F9FB;
+    --border-subtle: #EBEEF3;
+    --border-strong: #D5DBE5;
+    --text-primary: #1C1C1C;
+    --text-secondary: #4A4F57;
+    --text-muted: #6F7680;
+    --accent: #1C1C1C;
+    --accent-text: #1C1C1C;
+    --accent-dim: rgba(28, 28, 28, 0.06);
+    --accent-line: rgba(28, 28, 28, 0.28);
+    --info: #1A5FB4;
     --emerald: #15803D;
     --emerald-dim: rgba(21, 128, 61, 0.12);
     --amber: #8A6A00;
@@ -55,13 +63,23 @@
     --orange: #C2610C;
     --orange-dim: rgba(217, 115, 13, 0.14);
     --crimson: #C62839;
-    --crimson-dim: rgba(217, 45, 63, 0.10);
-    --header-bg: rgba(255, 255, 255, 0.86);
-    --row-hover: rgba(15, 27, 45, 0.035);
-    --shadow-card: 0 1px 2px rgba(15,27,45,.05);
-    --shadow-lift: 0 12px 28px -14px rgba(15,27,45,.28);
-    --glow: 0 0 0 1px rgba(198,40,57,.35), 0 0 14px rgba(198,40,57,.18);
+    --crimson-dim: rgba(217, 45, 63, 0.09);
+    --header-bg: rgba(255, 255, 255, 0.88);
+    --row-hover: rgba(28, 28, 28, 0.03);
+    --shadow-card: none;
+    --shadow-lift: 0 12px 28px -14px rgba(28, 28, 28, .22);
+    --glow: 0 0 0 1px rgba(198, 40, 57, .35), 0 0 14px rgba(198, 40, 57, .16);
+    --panel: #F7F9FB;
+    --card-a: #E3F5FF;
+    --card-b: #E5ECF6;
+    --line: #EEF0F3;
+    --side-bg: #FFFFFF;
+    --side-active: #F1F4F9;
+    --on-accent: #FFFFFF;
+    --c1: #95A4FC; --c2: #BAEDBD; --c3: #1C1C1C; --c4: #B1E3FF; --c5: #A8C5DA; --c6: #A1E3CB;
 }
+
+.btn-primary { color: var(--on-accent); }
 
 body { font-family: var(--font-sans); }
 .soc-header { background: var(--header-bg); }
@@ -163,3 +181,4 @@ button:active { transform: scale(.97); }
 .badge-medium { background: var(--amber-dim); color: var(--amber); border-color: var(--amber); }
 .badge-low { background: var(--accent-dim); color: var(--info); border-color: var(--info); }
 .world-map .map-svg { max-height: 300px; }
+

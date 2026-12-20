@@ -65,7 +65,7 @@ def build_pdf(site_id: int | None, hours: int = 24) -> tuple[bytes, str]:
 
     el: list[Any] = []
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    el += [Paragraph("Sentinel SOC: security report", h1), Paragraph(f"Scope: {_esc(scope)} · window: last {hours} h · generated {stamp}", muted), Spacer(1, 8)]
+    el += [Paragraph("AI threat detect: security report", h1), Paragraph(f"Scope: {_esc(scope)} · window: last {hours} h · generated {stamp}", muted), Spacer(1, 8)]
 
     rate = (threats / reqs * 100) if reqs else 0
     el.append(Paragraph("Summary", h2))
@@ -104,6 +104,6 @@ def build_pdf(site_id: int | None, hours: int = 24) -> tuple[bytes, str]:
 
     buf = io.BytesIO()
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=14 * mm,
-                      title="Sentinel SOC security report", author="Sentinel SOC").build(el)
+                      title="AI threat detect security report", author="AI threat detect").build(el)
     name = f"soc-report-{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%d-%H%M')}.pdf"
     return buf.getvalue(), name

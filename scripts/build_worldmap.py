@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the offline world-map assets used by the dashboard (run once; outputs are committed).
+"""Build the offline world-map assets used by the dashboard (fetched automatically by deploy; outputs are not committed).
 
-  static/data/world.json            single SVG path of country outlines (equirectangular, lat 85..-58)
-  src/web/data/countries.json       ISO-2 -> {name, lat, lon} centroids for plotting attack origins
+  data/map/world.json               single SVG path of country outlines (equirectangular, lat 85..-58)
+  data/intel/countries.json         ISO-2 -> {name, lat, lon} centroids for plotting attack origins
 
 Sources: Natural Earth 110m countries (public domain), gavinr/world-countries-centroids (MIT).
 """
@@ -43,13 +43,13 @@ def main():
         for poly in polys:
             for r in poly[:1]:  # outer ring only
                 d.append(ring(r))
-    (ROOT / "static" / "data").mkdir(parents=True, exist_ok=True)
-    (ROOT / "static" / "data" / "world.json").write_text(json.dumps({"w": W, "h": H, "top": TOP, "bot": BOT, "d": "".join(d)}, separators=(",", ":")))
+    (ROOT / "data" / "map").mkdir(parents=True, exist_ok=True)
+    (ROOT / "data" / "map" / "world.json").write_text(json.dumps({"w": W, "h": H, "top": TOP, "bot": BOT, "d": "".join(d)}, separators=(",", ":")))
     cc = {}
     for row in csv.DictReader(io.StringIO(get(f"{GH}/gavinr/world-countries-centroids/master/dist/countries.csv"))):
         cc[row["ISO"].upper()] = {"name": row["COUNTRY"], "lat": round(float(row["latitude"]), 2), "lon": round(float(row["longitude"]), 2)}
-    (ROOT / "src" / "web" / "data").mkdir(parents=True, exist_ok=True)
-    (ROOT / "src" / "web" / "data" / "countries.json").write_text(json.dumps(cc, separators=(",", ":"), sort_keys=True))
+    (ROOT / "data" / "intel").mkdir(parents=True, exist_ok=True)
+    (ROOT / "data" / "intel" / "countries.json").write_text(json.dumps(cc, separators=(",", ":"), sort_keys=True))
     print("world.json + countries.json written;", len(cc), "countries")
 
 

@@ -157,7 +157,7 @@ def create_app(
         return None
 
     # --- UI Routes ---
-    @app.route("/")
+    @app.route("/flow")
     def index():
         eng = _get_engine()
         meta = eng.get_metadata()
@@ -348,14 +348,29 @@ def create_app(
     return app
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m src.deploy", description="Start AI threat detect (first run also fetches data and trains the models).")
+    ap.add_argument("--setup-only", action="store_true", help="fetch data and train models, then exit without starting the server")
+    ap.add_argument("--retrain", action="store_true", help="rebuild both models from the data on disk")
+    ap.add_argument("--refresh-data", action="store_true", help="re-download all datasets, then retrain")
+    args = ap.parse_args(argv)
+
+    if os.environ.get("AUTO_SETUP", "true").lower() not in {"0", "false", "no"}:
+        from src.bootstrap import ensure_ready
+        ensure_ready(retrain=args.retrain, refresh_data=args.refresh_data)
+    if args.setup_only:
+        return
     application = create_app()
-    # Warm up engine once at startup so first request is instant
-    get_engine()
+    get_engine()   # warm up once so the first request is instant
     if settings.debug:
         application.run(host=settings.host, port=settings.port, debug=True)
     else:
         from waitress import serve
 
-        logger.info("Starting Waitress production server on http://%s:%s", settings.host, settings.port)
+        logger.info("AI threat detect running on http://%s:%s", settings.host, settings.port)
         serve(application, host=settings.host, port=settings.port, threads=6)
+
+
+if __name__ == "__main__":
+    main()

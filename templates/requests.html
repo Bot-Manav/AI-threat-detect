@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}All Requests · AI threat detect{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1 class="page-title">All requests</h1>
+        <p class="page-subtitle">Every request your connected sites receive. Red rows were flagged by the AI. If you spot an attack it let through, mark it: that is counted as a miss and used to retrain.</p>
+    </div>
+    <div class="head-tools">
+        <div class="live-pill" id="livePill"><span class="status-dot" aria-hidden="true"></span><span id="liveText">connecting…</span></div>
+        <select id="rSite" class="btn-secondary" aria-label="Site"><option value="">All sites</option>{% for s in sites if s.active %}<option value="{{ s.id }}">{{ s.name }} ({{ s.domain }})</option>{% endfor %}</select>
+        <button class="btn-secondary" id="rClear" type="button" title="Hide everything seen so far from this screen. Nothing is deleted; use Recall to bring it back.">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg> Clear screen
+        </button>
+    </div>
+</div>
+
+<div class="clear-banner hidden" id="clearBanner" role="status">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+    <span id="clearText">Screen cleared.</span>
+    <button class="btn-secondary" id="rRecall" type="button">Recall everything</button>
+</div>
+
+<div class="error-banner hidden" id="rErr"></div>
+
+<section class="kpi-strip" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+    <div class="kpi-card"><div class="kpi-label">Requests shown</div><div class="kpi-value" id="qTotal">0</div><div class="kpi-meta">in the list below</div></div>
+    <div class="kpi-card"><div class="kpi-label">Flagged by AI</div><div class="kpi-value" id="qFlagged">0</div><div class="kpi-meta">red rows</div></div>
+    <div class="kpi-card"><div class="kpi-label">Clean</div><div class="kpi-value" id="qClean">0</div><div class="kpi-meta">passed all checks</div></div>
+    <div class="kpi-card miss"><div class="kpi-label">Missed by AI</div><div class="kpi-value" id="qMissed">0</div><div class="kpi-meta" id="qMissMeta">analyst-marked attacks</div></div>
+</section>
+
+<section class="panel">
+    <div class="panel-body" style="padding-bottom:6px">
+        <div class="filter-bar" role="search" style="margin:0">
+            <div class="seg" id="vSeg" role="group" aria-label="Show">
+                <button type="button" data-v="" class="active">All</button><button type="button" data-v="flagged">Flagged</button><button type="button" data-v="clean">Clean</button>
+                <button type="button" data-v="missed">Missed by AI</button><button type="button" data-v="reviewed">Reviewed</button>
+            </div>
+            <input id="rQ" type="search" placeholder="Search URL, IP or summary" aria-label="Search requests" maxlength="100" />
+            <select id="rCat" aria-label="Category"><option value="">All categories</option>{% for c in categories %}<option>{{ c }}</option>{% endfor %}</select>
+            <button class="btn-secondary" id="rPause" type="button">Pause</button>
+            <button class="btn-secondary" id="rCsv" type="button">Export CSV</button>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table class="soc-table" id="reqTable">
+            <thead><tr><th>Time</th><th>Verdict</th><th>Risk</th><th>Method</th><th>Request</th><th>Source IP</th><th>HTTP</th><th>Analyst</th><th style="text-align:right">Mark</th></tr></thead>
+            <tbody id="reqBody"><tr><td colspan="9" class="muted-cell">Loading…</td></tr></tbody>
+        </table>
+    </div>
+    <div class="panel-body"><button class="btn-secondary" id="rMore" type="button">Load older</button></div>
+</section>
+
+<aside id="detail" class="drawer hidden" aria-label="Request detail"></aside>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}

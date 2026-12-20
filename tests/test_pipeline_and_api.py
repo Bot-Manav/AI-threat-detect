@@ -66,7 +66,7 @@ def client(tmp_path: Path):
 
 
 def test_pages_render_with_security_headers(client) -> None:
-    for route in ("/", "/history", "/analytics", "/explanation", "/health"):
+    for route in ("/", "/flow", "/traffic", "/requests", "/help", "/history", "/analytics", "/explanation", "/health"):
         resp = client.get(route)
         assert resp.status_code == 200, f"Route {route} failed with {resp.status_code}"
         assert resp.headers.get("X-Content-Type-Options") == "nosniff"

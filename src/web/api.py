@@ -99,7 +99,7 @@ def optional_password_gate():
                 return None
         except Exception:  # noqa: BLE001
             pass
-    return Response("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="Sentinel SOC"'})
+    return Response("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="AI threat detect"'})
 
 
 # -------------------------------------------------------------------- ingest ---
@@ -163,6 +163,22 @@ def _site_arg() -> int | None:
     return int(v) if v and v.isdigit() else None
 
 
+def _since_arg() -> float | None:
+    try:
+        v = float(request.args.get("since_ts", 0) or 0)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+@bp.route("/api/v1/web/map/world.json")
+def world_map():
+    f = settings.data_dir / "map" / "world.json"
+    if not f.exists():
+        return _err("Map data not fetched yet (run: python -m src.deploy).", 404)
+    return Response(f.read_bytes(), mimetype="application/json", headers={"Cache-Control": "public, max-age=86400"})
+
+
 @bp.route("/api/v1/web/health")
 def health():
     return _ok(pipeline=get_pipeline().stats(), model=load_metadata(), detector_ready=get_detector().ready)
@@ -171,7 +187,7 @@ def health():
 @bp.route("/api/v1/web/overview")
 def overview():
     minutes = min(max(int(request.args.get("minutes", 60)), 5), 1440)
-    data = sw.overview(_site_arg(), minutes)
+    data = sw.overview(_site_arg(), minutes, _since_arg())
     cn = get_intel().countries
     return _ok(**data, country_names={o["country"]: cn.get(o["country"], {}) for o in data["origins"]}, pipeline=get_pipeline().stats())
 
@@ -182,8 +198,44 @@ def events():
     rows = sw.list_events(_site_arg(), since_id=int(a.get("since_id", 0) or 0), min_severity=a.get("min_severity"),
                           category=a.get("category") or None, threats_only=a.get("threats_only") == "1",
                           status=a.get("status") or None, ip=a.get("ip") or None, q=(a.get("q") or "")[:100] or None,
-                          limit=int(a.get("limit", 100)), before_id=int(a.get("before_id", 0) or 0) or None)
+                          limit=int(a.get("limit", 100)), before_id=int(a.get("before_id", 0) or 0) or None,
+                          verdict=a.get("verdict") or None, since_ts=_since_arg(), kind=a.get("kind") or None)
     return _ok(events=rows)
+
+
+@bp.route("/api/v1/web/events/hidden")
+def events_hidden():
+    """How much a screen 'Clear' is currently hiding (the data itself is never deleted)."""
+    try:
+        ts = float(request.args.get("before_ts", 0))
+    except ValueError:
+        return _err("before_ts must be a number.")
+    return _ok(**sw.count_before(ts, _site_arg()))
+
+
+@bp.route("/api/v1/web/events/<int:eid>/mark", methods=["POST"])
+def event_mark(eid: int):
+    """Analyst verdict: attack (a miss if the AI let it through) / benign / clear."""
+    if (g := _csrf_guard()):
+        return g
+    d = request.get_json(silent=True) or {}
+    try:
+        r = sw.mark_event(eid, str(d.get("verdict", "")))
+    except ValueError as exc:
+        return _err(str(exc))
+    if r is None:
+        return _err("Event not found.", 404)
+    return _ok(**r, stats=sw.ai_stats())
+
+
+@bp.route("/api/v1/web/ai-stats")
+def ai_stats():
+    return _ok(stats=sw.ai_stats(_site_arg()))
+
+
+@bp.route("/api/v1/web/activity")
+def activity():
+    return _ok(activity=sw.list_activity(int(request.args.get("limit", 12) or 12)))
 
 
 @bp.route("/api/v1/web/events/<int:eid>", methods=["GET", "PATCH"])
@@ -230,6 +282,8 @@ def incident(iid: int):
         try:
             if not sw.update_incident(iid, d.get("status"), d.get("note")):
                 return _err("Incident not found.", 404)
+            if d.get("status"):
+                sw.log_activity("incident", f"Incident #{iid} set to {str(d['status']).replace('_', ' ')}", None, iid)
         except ValueError as exc:
             return _err(str(exc))
         return _ok()
@@ -301,6 +355,7 @@ def block():
     except sw.BlockError as exc:
         return _err(str(exc))
     sw.bulk_update_ip(r["ip"], "investigating")
+    sw.log_activity("block", f"Blocked {r['ip']}: {str(d.get('reason') or 'analyst action')[:80]}", d.get("site_id"))
     return _ok(block=r)
 
 
@@ -308,7 +363,9 @@ def block():
 def unblock(ip: str):
     if (g := _csrf_guard()):
         return g
-    return _ok(removed=sw.remove_block(ip))
+    n = sw.remove_block(ip)
+    sw.log_activity("unblock", f"Unblocked {ip}")
+    return _ok(removed=n)
 
 
 @bp.route("/api/v1/web/blocklist")
@@ -345,6 +402,7 @@ def sites():
         if not name or not domain:
             return _err("name and domain are required.")
         site, key = sw.create_site(name, domain)
+        sw.log_activity("site", f"Connected site {name} ({domain})", site["id"])
         return _ok(site=site, api_key=key, note="Copy this key now: it is shown once and only its hash is stored.")
     return _ok(sites=sw.list_sites())
 
@@ -394,9 +452,20 @@ def test_attack():
 
 
 # ---------------------------------------------------------------------- pages ---
+@bp.route("/")
 @bp.route("/traffic")
 def traffic_page():
     return render_template("traffic.html", active_page="traffic", sites=sw.list_sites(), categories=sorted(PLAYBOOKS))
+
+
+@bp.route("/requests")
+def requests_page():
+    return render_template("requests.html", active_page="requests", sites=sw.list_sites(), categories=sorted(PLAYBOOKS))
+
+
+@bp.route("/help")
+def help_page():
+    return render_template("help.html", active_page="help", sites=sw.list_sites(), base_url=_base_url())
 
 
 @bp.route("/incidents")

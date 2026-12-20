@@ -123,7 +123,7 @@ class Notifier:
 
     def send_test(self) -> dict[str, str]:
         """Synchronous test of every configured channel (used by the dashboard button)."""
-        return self._deliver("[TEST] Sentinel SOC notification test. If you can read this, alerts will reach this channel.", "TEST")
+        return self._deliver("[TEST] AI threat detect notification test. If you can read this, alerts will reach this channel.", "TEST")
 
     def stats(self) -> dict[str, Any]:
         return {"channels": channels(), "min_severity": _env("NOTIFY_MIN_SEVERITY", "HIGH").upper(), "sent": self.sent,

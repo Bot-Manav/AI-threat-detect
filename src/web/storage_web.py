@@ -58,6 +58,10 @@ def init_web_db() -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS ux_block ON blocklist(ip, IFNULL(site_id, 0)) WHERE active = 1;
         """)
         c.executescript("""
+        CREATE TABLE IF NOT EXISTS activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+            site_id INTEGER, ref_id INTEGER);
+        CREATE INDEX IF NOT EXISTS ix_act_ts ON activity(ts);
         CREATE TABLE IF NOT EXISTS incidents (
             id INTEGER PRIMARY KEY AUTOINCREMENT, site_id INTEGER NOT NULL, client_ip TEXT NOT NULL, title TEXT, severity TEXT,
             status TEXT DEFAULT 'open', first_seen REAL NOT NULL, last_seen REAL NOT NULL, event_count INTEGER DEFAULT 0,
@@ -157,8 +161,21 @@ def _row(r: sqlite3.Row, full: bool = False) -> dict[str, Any]:
 
 def list_events(site_id: int | None = None, since_id: int = 0, min_severity: str | None = None, category: str | None = None,
                 threats_only: bool = False, status: str | None = None, ip: str | None = None, q: str | None = None,
-                limit: int = 100, before_id: int | None = None) -> list[dict[str, Any]]:
+                limit: int = 100, before_id: int | None = None, verdict: str | None = None,
+                since_ts: float | None = None, kind: str | None = None) -> list[dict[str, Any]]:
     where, args = ["1=1"], []
+    if kind in ("request", "behavior"):
+        where.append("kind=?"); args.append(kind)
+    if since_ts:
+        where.append("ts>?"); args.append(since_ts)
+    if verdict == "flagged":
+        where.append("(is_threat=1 OR feedback='fn')")
+    elif verdict == "clean":
+        where.append("is_threat=0 AND IFNULL(feedback,'')<>'fn'")
+    elif verdict == "missed":
+        where.append("feedback='fn'")
+    elif verdict == "reviewed":
+        where.append("feedback IS NOT NULL")
     if site_id:
         where.append("site_id=?"); args.append(site_id)
     if since_id:
@@ -199,11 +216,83 @@ def update_event(event_id: int, status: str | None = None, note: str | None = No
             sets.append("feedback='fp'")
     if note is not None:
         sets.append("note=?"); args.append(note[:2000])
-    if feedback in ("tp", "fp", ""):
+    if feedback in ("tp", "fp", "fn", ""):
         sets.append("feedback=?"); args.append(feedback or None)
     with db() as c:
         cur = c.execute(f"UPDATE web_events SET {', '.join(sets)} WHERE id=?", (*args, event_id))
     return cur.rowcount > 0
+
+
+def mark_event(event_id: int, verdict: str) -> dict[str, Any] | None:
+    """Analyst verdict on one request. `attack` on a request the AI let through is recorded as a MISS ('fn');
+    `attack` on one it flagged is a confirmed catch ('tp'); `benign` on a flagged one is a false alarm ('fp');
+    `benign` on a clean one just clears any earlier mark."""
+    if verdict not in ("attack", "benign", "clear"):
+        raise ValueError("verdict must be attack, benign or clear")
+    with db() as c:
+        r = c.execute("SELECT id,is_threat,site_id,client_ip,method,url FROM web_events WHERE id=?", (event_id,)).fetchone()
+        if not r:
+            return None
+        flagged = bool(r["is_threat"])
+        fb = None if verdict == "clear" else ("tp" if flagged else "fn") if verdict == "attack" else ("fp" if flagged else None)
+        sets, args = ["feedback=?", "updated_at=?"], [fb, time.time()]
+        if fb == "fp":
+            sets.append("status='false_positive'")
+        elif fb in ("tp", "fn"):
+            sets.append("status=CASE WHEN status IN ('resolved','false_positive') THEN 'open' ELSE status END")
+        c.execute(f"UPDATE web_events SET {', '.join(sets)} WHERE id=?", (*args, event_id))
+    label = {"tp": "confirmed an attack the AI caught", "fp": "marked a flagged request as a false alarm",
+             "fn": "marked a request as an attack the AI MISSED", None: "cleared the analyst mark on a request"}[fb]
+    log_activity("mark", f"Analyst {label}: {r['method']} {(r['url'] or '')[:70]}", r["site_id"], event_id)
+    return {"id": event_id, "feedback": fb, "was_flagged": flagged}
+
+
+def ai_stats(site_id: int | None = None) -> dict[str, Any]:
+    """How the AI is doing on requests an analyst has actually reviewed."""
+    sc, sa = ("AND site_id=?", [site_id]) if site_id else ("", [])
+    with db() as c:
+        r = c.execute(f"""SELECT SUM(feedback='tp') tp, SUM(feedback='fp') fp, SUM(feedback='fn') fn,
+            SUM(feedback='fn' AND ts>=?) fn_24h, COUNT(*) total FROM web_events WHERE feedback IS NOT NULL {sc}""",
+                      (time.time() - 86400, *sa)).fetchone()
+    tp, fp, fn = (r["tp"] or 0), (r["fp"] or 0), (r["fn"] or 0)
+    return {"caught": tp, "false_alarms": fp, "missed": fn, "missed_24h": r["fn_24h"] or 0, "reviewed": tp + fp + fn,
+            "miss_rate": round(fn / (tp + fn), 3) if (tp + fn) else None,
+            "precision": round(tp / (tp + fp), 3) if (tp + fp) else None}
+
+
+def log_activity(kind: str, text: str, site_id: int | None = None, ref_id: int | None = None) -> None:
+    try:
+        with db() as c:
+            c.execute("INSERT INTO activity(ts,kind,text,site_id,ref_id) VALUES (?,?,?,?,?)", (time.time(), kind, text[:300], site_id, ref_id))
+            c.execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500)")
+    except sqlite3.Error:
+        pass        # the activity feed is informational; never let it break a response action
+
+
+def list_activity(limit: int = 12) -> list[dict[str, Any]]:
+    with db() as c:
+        rows = c.execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?", (min(limit, 100),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_before(ts: float, site_id: int | None = None) -> dict[str, int]:
+    """Size of what a screen 'Clear' is hiding (rows at or before ts)."""
+    sc, sa = ("AND site_id=?", [site_id]) if site_id else ("", [])
+    with db() as c:
+        r = c.execute(f"SELECT COUNT(*) n, SUM(is_threat=1) flagged FROM web_events WHERE ts<=? {sc}", (ts, *sa)).fetchone()
+    return {"requests": r["n"] or 0, "flagged": r["flagged"] or 0}
+
+
+def trim_benign(cap: int) -> int:
+    """Keep storage bounded: drop the oldest clean requests that no analyst touched once there are more than `cap`."""
+    with db() as c:
+        n = c.execute("SELECT COUNT(*) FROM web_events WHERE is_threat=0").fetchone()[0]
+        if n <= cap:
+            return 0
+        cut = c.execute("SELECT id FROM web_events WHERE is_threat=0 ORDER BY id DESC LIMIT 1 OFFSET ?", (cap,)).fetchone()
+        if not cut:
+            return 0
+        return c.execute("DELETE FROM web_events WHERE is_threat=0 AND feedback IS NULL AND kind='request' AND id<=?", (cut[0],)).rowcount
 
 
 def bulk_update_ip(ip: str, status: str) -> int:
@@ -213,18 +302,20 @@ def bulk_update_ip(ip: str, status: str) -> int:
 
 
 # --------------------------------------------------------------- overview ---
-def overview(site_id: int | None = None, minutes: int = 60) -> dict[str, Any]:
+def overview(site_id: int | None = None, minutes: int = 60, since_ts: float | None = None) -> dict[str, Any]:
     now = time.time()
     since_min = int(now // 60) - minutes
+    if since_ts:
+        since_min = max(since_min, int(since_ts // 60) + 1)
     sc, sa = ("AND site_id=?", [site_id]) if site_id else ("", [])
     with db() as c:
         mins = c.execute(f"SELECT minute,SUM(total) t,SUM(flagged) f,SUM(high) h FROM web_minutes WHERE minute>=? {sc} GROUP BY minute ORDER BY minute",
                          (since_min, *sa)).fetchall()
-        day = now - 86400
+        day = max(now - 86400, since_ts or 0)
         k = c.execute(f"""SELECT COUNT(*) FILTER (WHERE is_threat=1) threats, COUNT(*) FILTER (WHERE severity IN ('HIGH','CRITICAL')) high,
             COUNT(*) FILTER (WHERE is_threat=1 AND status='open') open_threats, COUNT(DISTINCT CASE WHEN is_threat=1 THEN client_ip END) attackers
             FROM web_events WHERE ts>=? {sc}""", (day, *sa)).fetchone()
-        reqs24 = c.execute(f"SELECT IFNULL(SUM(total),0) FROM web_minutes WHERE minute>=? {sc}", (int(day // 60), *sa)).fetchone()[0]
+        reqs24 = c.execute(f"SELECT IFNULL(SUM(total),0) FROM web_minutes WHERE minute>=? {sc}", (int(day // 60) + (1 if since_ts else 0), *sa)).fetchone()[0]
         cats = c.execute(f"SELECT category,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? {sc} GROUP BY category ORDER BY n DESC LIMIT 12", (day, *sa)).fetchall()
         paths = c.execute(f"SELECT path,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? AND kind='request' {sc} GROUP BY path ORDER BY n DESC LIMIT 8", (day, *sa)).fetchall()
         sev = c.execute(f"SELECT severity,COUNT(*) n FROM web_events WHERE is_threat=1 AND ts>=? {sc} GROUP BY severity", (day, *sa)).fetchall()
@@ -304,7 +395,7 @@ def list_blocks(site_id: int | None = None) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ misc ---
 def feedback_rows(limit: int = 20000) -> list[dict[str, Any]]:
     with db() as c:
-        rows = c.execute("SELECT id,category,feedback,request_json,status FROM web_events WHERE feedback IN ('tp','fp') ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = c.execute("SELECT id,category,feedback,request_json,status FROM web_events WHERE feedback IN ('tp','fp','fn') ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 

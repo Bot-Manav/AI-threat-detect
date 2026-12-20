@@ -12,14 +12,12 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Local datasets, trained model binaries, and SQLite databases
+# Nothing is bundled: datasets, IP feeds, map data and trained models are fetched/built by
+# `python -m src.deploy` on first run. Only the placeholder files stay in git.
 data/*
 !data/.gitkeep
-!data/intel/
-data/intel/raw/
-# trained bundles (<25 MB total) ARE committed so the app runs after clone
-models/*.pkl
-models/*.onnx
+models/*
+!models/.gitkeep
 *.db
 *.db-wal
 *.db-shm

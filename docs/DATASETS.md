@@ -1,6 +1,6 @@
 # Datasets
 
-`python scripts/fetch_datasets.py` downloads everything below into `data/` and writes `data/MANIFEST.json` (sha256). Raw datasets are not bundled (size, licences).
+`python -m src.deploy` (which runs `scripts/fetch_datasets.py`) downloads everything below into `data/` and writes `data/MANIFEST.json` (sha256). Raw datasets are not bundled (size, licences).
 
 | Data | Used for | Source / licence |
 |---|---|---|

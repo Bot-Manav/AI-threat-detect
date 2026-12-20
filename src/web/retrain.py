@@ -43,7 +43,7 @@ def feedback_items() -> list[Labelled]:
         if not req.get("path"):
             continue
         ev = _event_from_stored(req)
-        if r["feedback"] == "tp":
+        if r["feedback"] in ("tp", "fn"):          # fn = an attack the AI missed: the most valuable label there is
             out.append(Labelled(ev, 1, _CAT_TO_FAMILY.get(r["category"], "other"), "feedback"))
         else:
             out.append(Labelled(ev, 0, "normal", "feedback"))

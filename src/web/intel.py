@@ -27,7 +27,6 @@ import numpy as np
 from src.config import settings
 
 log = logging.getLogger("soc.intel")
-_COUNTRIES_FILE = Path(__file__).parent / "data" / "countries.json"
 
 
 class IpIntel:
@@ -47,8 +46,8 @@ class IpIntel:
     # ------------------------------------------------------------------ loading
     def _load(self) -> None:
         try:
-            self.countries = json.loads(_COUNTRIES_FILE.read_text(encoding="utf-8"))
-        except OSError:
+            self.countries = json.loads((self.dir / "countries.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             self.countries = {}
         geo = self.dir / "geo_v4.npz"
         if geo.exists():

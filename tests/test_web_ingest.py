@@ -226,3 +226,81 @@ def test_pdf_report(env) -> None:
     r = c.get("/api/v1/web/report.pdf?hours=24")
     assert r.status_code == 200 and r.mimetype == "application/pdf" and r.data.startswith(b"%PDF") and len(r.data) > 2000
     assert c.get("/api/v1/web/report.pdf?hours=abc").status_code == 400
+
+
+# ------------------------------------------------ v4: all requests, clear/recall, analyst misses ---
+def _send(c, hdr, urls):
+    ids = []
+    r = c.post("/api/v1/ingest", json={"events": [{"method": "GET", "url": u, "client_ip": "45.33.32.156",
+                                                  "headers": {"user-agent": "Mozilla/5.0"}, "status": 200} for u in urls]}, headers=hdr)
+    assert r.status_code in (200, 202)
+    time.sleep(1.5)
+    return r
+
+
+def test_all_requests_are_listed_and_flagged_ones_marked(env) -> None:
+    c, hdr, _ = env
+    _send(c, hdr, ["/", "/shop?cat=lamps", SQLI])
+    allr = c.get("/api/v1/web/events?kind=request&limit=50").get_json()["events"]
+    assert len(allr) >= 3, "benign requests must be stored and listed"
+    flagged = c.get("/api/v1/web/events?kind=request&verdict=flagged").get_json()["events"]
+    clean = c.get("/api/v1/web/events?kind=request&verdict=clean").get_json()["events"]
+    assert any("UNION" in e["url"].upper() for e in flagged)
+    assert clean and all(not e["is_threat"] for e in clean)
+
+
+def test_marking_a_clean_request_as_attack_counts_as_ai_miss(env) -> None:
+    c, hdr, _ = env
+    _send(c, hdr, ["/shop?cat=lamps"])
+    clean = c.get("/api/v1/web/events?kind=request&verdict=clean").get_json()["events"][0]
+    assert c.post(f"/api/v1/web/events/{clean['id']}/mark", json={"verdict": "attack"}).status_code == 403   # CSRF header required
+    r = c.post(f"/api/v1/web/events/{clean['id']}/mark", json={"verdict": "attack"}, headers=CSRF).get_json()
+    assert r["feedback"] == "fn" and r["was_flagged"] is False
+    st = c.get("/api/v1/web/ai-stats").get_json()["stats"]
+    assert st["missed"] == 1 and st["miss_rate"] == 1.0
+    assert [e["id"] for e in c.get("/api/v1/web/events?verdict=missed").get_json()["events"]] == [clean["id"]]
+    assert c.get("/api/v1/web/events?kind=request&verdict=flagged").get_json()["events"][0]["id"] == clean["id"]
+    # the miss becomes a training label
+    from src.web.retrain import feedback_items
+    assert any(i.label == 1 for i in feedback_items())
+    # undo
+    assert c.post(f"/api/v1/web/events/{clean['id']}/mark", json={"verdict": "clear"}, headers=CSRF).get_json()["feedback"] is None
+    assert c.get("/api/v1/web/ai-stats").get_json()["stats"]["missed"] == 0
+
+
+def test_marking_flagged_requests_is_caught_or_false_alarm(env) -> None:
+    c, hdr, _ = env
+    _send(c, hdr, [SQLI])
+    ev = c.get("/api/v1/web/events?kind=request&verdict=flagged").get_json()["events"][0]
+    assert c.post(f"/api/v1/web/events/{ev['id']}/mark", json={"verdict": "attack"}, headers=CSRF).get_json()["feedback"] == "tp"
+    assert c.post(f"/api/v1/web/events/{ev['id']}/mark", json={"verdict": "benign"}, headers=CSRF).get_json()["feedback"] == "fp"
+    st = c.get("/api/v1/web/ai-stats").get_json()["stats"]
+    assert st["false_alarms"] == 1 and st["missed"] == 0
+    assert c.post(f"/api/v1/web/events/{ev['id']}/mark", json={"verdict": "nope"}, headers=CSRF).status_code == 400
+    assert c.post("/api/v1/web/events/999999/mark", json={"verdict": "attack"}, headers=CSRF).status_code == 404
+
+
+def test_clear_is_screen_only_since_filter_and_recall(env) -> None:
+    c, hdr, _ = env
+    _send(c, hdr, [SQLI, "/"])
+    mark = time.time()
+    time.sleep(0.05)
+    _send(c, hdr, ["/about"])
+    total = len(c.get("/api/v1/web/events?kind=request&limit=50").get_json()["events"])
+    after = c.get(f"/api/v1/web/events?kind=request&since_ts={mark}").get_json()["events"]
+    assert 0 < len(after) < total, "a cleared screen shows only newer rows"
+    assert c.get(f"/api/v1/web/overview?since_ts={mark + 3600}").get_json()["kpi"]["threats_24h"] == 0
+    assert c.get("/api/v1/web/overview").get_json()["kpi"]["threats_24h"] >= 1      # recall: nothing was deleted
+    hidden = c.get(f"/api/v1/web/events/hidden?before_ts={mark}").get_json()
+    assert hidden["requests"] >= 2 and hidden["flagged"] >= 1
+
+
+def test_activity_feed_and_new_pages(env) -> None:
+    c, hdr, _ = env
+    _send(c, hdr, [SQLI])
+    ev = c.get("/api/v1/web/events?verdict=flagged").get_json()["events"][0]
+    c.post(f"/api/v1/web/events/{ev['id']}/mark", json={"verdict": "attack"}, headers=CSRF)
+    acts = c.get("/api/v1/web/activity").get_json()["activity"]
+    assert any(a["kind"] == "mark" for a in acts) and any(a["kind"] == "site" for a in acts)
+    for page in ("/requests", "/help", "/traffic", "/"):
+        assert c.get(page).status_code == 200

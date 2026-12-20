@@ -6,10 +6,7 @@ and if it is down or slow your site is unaffected (nginx `mirror` ignores the mi
 ## 1. Run the SOC
 ```
 pip install -r requirements.txt
-python scripts/fetch_datasets.py          # optional: only needed to retrain
-python -m src.web.train_web               # builds models/web_threat_bundle.joblib (or use the shipped one)
-python -m src.train                       # flow (NSL-KDD) model
-python -m src.deploy                      # http://127.0.0.1:5000
+python -m src.deploy                      # first run fetches data + trains both models (~5 min), then serves http://127.0.0.1:5000
 ```
 Open **Sites & Setup**, create a site (`xyz.com`) and copy the API key — it is shown **once**; only its SHA-256 is stored.
 The "Send test attacks" button pushes known-bad requests through the real pipeline to prove the chain works.
@@ -80,7 +77,7 @@ Set `HONEYPOT_PATHS=/admin-backup,/.internal/debug` (comma list). Add the same p
 anything that requests them is a scanner and is raised as CRITICAL. The paths do not need to exist on your site.
 
 ## IP intelligence and the attack map
-`python scripts/fetch_datasets.py --only intel` downloads free feeds (DB-IP country, IPsum, FireHOL level1, Tor exit list) into `data/intel/`; re-run weekly.
+`python -m src.deploy` downloads (and refreshes weekly via `python scripts/fetch_datasets.py --only intel`) free feeds (DB-IP country, IPsum, FireHOL level1, Tor exit list) into `data/intel/`; re-run weekly.
 Every stored alert gets a country and a reputation (`malicious` / `suspicious` / `no reports`). The Web Traffic page shows an attack-origin map, and IP details
 show the reasons. For a second opinion set `ABUSEIPDB_KEY` (free key); it is only queried when an analyst clicks "Check AbuseIPDB".
 Country-level only (no city). Addresses in the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) get *demo* countries so the test button fills the map.
@@ -92,3 +89,26 @@ Defaults: HIGH+ only, one message per attacker+category per 10 minutes, at most 
 ## Incidents and reports
 Alerts from the same source IP are grouped into an **Incident** (new case after 30 minutes of silence) with ordered attack stages, a timeline, a combined playbook and respond actions.
 Resolving an incident closes its open alerts. **Download PDF** on Web Traffic produces a 24 h / 7 d / 30 d report (summary, categories, incidents, top attackers, targeted paths).
+
+
+## Try it on the demo shop (no nginx, no Docker)
+`Demo_Sites/morrow_market` is a self-contained Flask shop with no SOC code in it.
+
+```bash
+python Demo_Sites/morrow_market/app.py                       # the shop, port 8080
+python -m src.deploy                                         # the SOC, port 5000 (first run fetches data + trains)
+# in the SOC: Sites & Setup -> create a site -> copy the key
+python tools/mirror_proxy.py --target http://127.0.0.1:8080 --soc http://127.0.0.1:5000 --key sk_YOUR_KEY
+```
+Browse the shop through <http://127.0.0.1:8000>: every request reaches the shop unchanged and a copy goes to the SOC in the background.
+Try `/shop?q=' OR 1=1--` or `/shop?q=<script>alert(1)</script>`. Add `--demo-ip-header` and send `X-Demo-IP: 198.51.100.77`
+to pretend the visitor comes from another address (so the map and Top attackers have something to show).
+
+## Reviewing requests and teaching the AI
+* **All Requests** lists every request (clean and flagged). Storage is bounded: `STORE_BENIGN_RATE` (default `1.0`) and
+  `MAX_BENIGN_ROWS` (default `200000`, oldest unreviewed clean rows are trimmed first).
+* Mark a request **attack**: if the AI had called it clean this is a *miss* (`feedback = fn`); on a flagged request it is a confirmed catch (`tp`).
+  Mark a flagged request **benign** for a false alarm (`fp`). `POST /api/v1/web/events/<id>/mark {"verdict": "attack|benign|clear"}`.
+* `GET /api/v1/web/ai-stats` returns caught / false alarms / missed and the miss rate over analyst-reviewed requests.
+* `python -m src.web.train_web --feedback` retrains with these labels; misses are weighted highest.
+* **Clear screen** is client-side only: the browser remembers a timestamp and adds `since_ts` to its queries. Recall removes it.
