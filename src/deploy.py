@@ -111,6 +111,8 @@ def create_app(
     app.config["MAX_CONTENT_LENGTH"] = settings.max_upload_bytes
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["DASHBOARD_PASSWORD"] = settings.dashboard_password
+    app.config["DEV_ALLOW_NO_AUTH"] = settings.dev_allow_no_auth
 
     target_db = db_path or settings.db_path
     init_db(target_db)
@@ -118,6 +120,7 @@ def create_app(
     from src.web import api as web_api
     set_default_db(target_db)
     web_api.register(app)
+    _csrf_guard = web_api._csrf_guard
     limiter = SlidingWindowRateLimiter(rate_limit_per_min or settings.rate_limit_per_min)
 
     def _get_engine() -> ThreatInferenceEngine:
@@ -231,6 +234,8 @@ def create_app(
     @app.route("/api/v1/predict", methods=["POST"])
     @app.route("/predict", methods=["POST"])
     def api_predict():
+        if (g := _csrf_guard()) is not None:
+            return g
         limited = _enforce_rate_limit()
         if limited is not None:
             return limited
@@ -266,6 +271,8 @@ def create_app(
 
     @app.route("/api/v1/predict/batch", methods=["POST"])
     def api_predict_batch():
+        if (g := _csrf_guard()) is not None:
+            return g
         limited = _enforce_rate_limit()
         if limited is not None:
             return limited
@@ -319,6 +326,8 @@ def create_app(
 
     @app.route("/api/v1/alerts/<int:alert_id>", methods=["PATCH"])
     def api_update_alert(alert_id: int):
+        if (g := _csrf_guard()) is not None:
+            return g
         body = request.get_json(silent=True) or {}
         new_status = str(body.get("status", "")).strip().lower()
         try:
@@ -331,6 +340,8 @@ def create_app(
 
     @app.route("/api/v1/alerts/<int:alert_id>", methods=["DELETE"])
     def api_delete_alert(alert_id: int):
+        if (g := _csrf_guard()) is not None:
+            return g
         deleted = delete_alert(alert_id, target_db)
         if not deleted:
             return jsonify({"success": False, "error": "Alert not found."}), 404
@@ -361,6 +372,11 @@ def main(argv: list[str] | None = None) -> None:
         ensure_ready(retrain=args.retrain, refresh_data=args.refresh_data)
     if args.setup_only:
         return
+    if not settings.dashboard_password and not settings.dev_allow_no_auth:
+        raise SystemExit(
+            "Refusing to start without authentication: set DASHBOARD_PASSWORD in your environment/.env, "
+            "or explicitly set DEV_ALLOW_NO_AUTH=true for local development only."
+        )
     application = create_app()
     get_engine()   # warm up once so the first request is instant
     if settings.debug:

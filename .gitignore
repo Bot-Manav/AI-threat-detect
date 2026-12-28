@@ -26,9 +26,12 @@ models/*
 
 # Environment secrets and logs
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.key
 *.log
+.ipynb_checkpoints/
 
 # IDE and OS artifacts
 .vscode/

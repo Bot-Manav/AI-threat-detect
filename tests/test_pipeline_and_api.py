@@ -56,11 +56,15 @@ def test_engine_batch_scoring_prioritizes_risk() -> None:
     assert scores == sorted(scores, reverse=True)
 
 
+CSRF = {"X-Requested-With": "soc-dashboard"}
+
+
 @pytest.fixture()
 def client(tmp_path: Path):
     db_file = tmp_path / "test_soc.db"
     app = create_app(db_path=db_file, engine=get_engine(), rate_limit_per_min=5)
     app.config["TESTING"] = True
+    app.config["DEV_ALLOW_NO_AUTH"] = True
     with app.test_client() as test_client:
         yield test_client
 
@@ -76,11 +80,11 @@ def test_pages_render_with_security_headers(client) -> None:
 
 def test_predict_persist_triage_and_rate_limit(client) -> None:
     # Invalid JSON rejected cleanly
-    bad = client.post("/api/v1/predict", data="not-json", content_type="application/json")
+    bad = client.post("/api/v1/predict", data="not-json", content_type="application/json", headers=CSRF)
     assert bad.status_code == 400
 
     # Valid threat prediction persisted & triageable
-    resp = client.post("/api/v1/predict", json=SCENARIO_PRESETS["dos_syn_flood"]["payload"])
+    resp = client.post("/api/v1/predict", json=SCENARIO_PRESETS["dos_syn_flood"]["payload"], headers=CSRF)
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["success"] is True
@@ -93,11 +97,11 @@ def test_predict_persist_triage_and_rate_limit(client) -> None:
     assert b"TreeSHAP" in exp_resp.data
 
     # Triage status update + delete
-    patch_resp = client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"})
+    patch_resp = client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"}, headers=CSRF)
     assert patch_resp.status_code == 200
     assert patch_resp.get_json()["status"] == "investigating"
 
-    del_resp = client.delete(f"/api/v1/alerts/{alert_id}")
+    del_resp = client.delete(f"/api/v1/alerts/{alert_id}", headers=CSRF)
     assert del_resp.status_code == 200
 
     # Batch CSV upload
@@ -110,6 +114,7 @@ def test_predict_persist_triage_and_rate_limit(client) -> None:
         "/api/v1/predict/batch",
         data={"file": (io.BytesIO(csv_bytes), "sample_flows.csv")},
         content_type="multipart/form-data",
+        headers=CSRF,
     )
     assert batch_resp.status_code == 200
     batch_json = batch_resp.get_json()
@@ -118,6 +123,6 @@ def test_predict_persist_triage_and_rate_limit(client) -> None:
 
     # Exceed rate limit (limit=5, we made 2 single + 1 batch = 3; 3 more -> 429)
     for _ in range(2):
-        assert client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"]).status_code == 200
-    over = client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"])
+        assert client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=CSRF).status_code == 200
+    over = client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=CSRF)
     assert over.status_code == 429

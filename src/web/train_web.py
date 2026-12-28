@@ -28,6 +28,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
 from src.config import settings
+from src.model_integrity import write_checksum
 from src.web.datasets import Labelled, inject_payloads, load_labelled, load_payload_files, synth_benign
 from src.web.detector import BUNDLE_NAME, META_NAME, PROFILES
 from src.web.http_event import HttpEvent
@@ -196,7 +197,9 @@ def run(evaluate: bool = False, use_feedback: bool = False) -> dict[str, Any]:
     final = fit_models(texts, X_num, y, fam, w)
     bundle = {**final, "thresholds": thresholds, "version": VERSION, "numeric_names": NUMERIC_NAMES}
     settings.model_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump(bundle, settings.model_dir / BUNDLE_NAME, compress=3)
+    bundle_path = settings.model_dir / BUNDLE_NAME
+    joblib.dump(bundle, bundle_path, compress=3)
+    metadata["bundle_sha256"] = write_checksum(bundle_path)
     (settings.model_dir / META_NAME).write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     log.info("saved %s (%.1fs total)", settings.model_dir / BUNDLE_NAME, time.time() - t0)
     return metadata

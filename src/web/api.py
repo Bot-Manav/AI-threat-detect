@@ -37,8 +37,16 @@ SAMPLE_REQUESTS = [
 
 # ------------------------------------------------------------------ helpers ---
 def _api_key() -> str | None:
-    k = request.headers.get("X-Api-Key") or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    return k or request.args.get("key")
+    """Read site API key strictly from HTTP headers (query-param keys are rejected)."""
+    api_key = (request.headers.get("X-Api-Key") or "").strip()
+    if api_key:
+        return api_key
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if token:
+            return token
+    return None
 
 
 def _site() -> dict[str, Any] | None:
@@ -58,7 +66,7 @@ def _site() -> dict[str, Any] | None:
 def _need_key():
     site = _site()
     if not site:
-        return None, (jsonify({"success": False, "error": "Missing or invalid API key (X-Api-Key header)."}), 401)
+        return None, (jsonify({"success": False, "error": "Missing or invalid API key (use X-Api-Key or Authorization: Bearer header)."}), 401)
     return site, None
 
 
@@ -84,18 +92,28 @@ def _base_url() -> str:
 
 @bp.before_app_request
 def optional_password_gate():
-    """Off by default (DASHBOARD_PASSWORD empty). When set, dashboard pages/APIs need HTTP Basic auth;
-    key-authenticated machine endpoints (ingest, mirror, blocklist) are exempt."""
-    if not settings.dashboard_password:
-        return None
+    """Fail-closed HTTP Basic auth gate: requires DASHBOARD_PASSWORD unless DEV_ALLOW_NO_AUTH=true
+    is explicitly set for local development. Key-authenticated machine endpoints (ingest, mirror,
+    blocklist) and static assets are exempt."""
     p = request.path
     if p.startswith(("/mirror", "/api/v1/ingest", "/api/v1/blocklist", "/static/")):
         return None
+    from flask import current_app
+    expected_pw = current_app.config.get("DASHBOARD_PASSWORD", settings.dashboard_password)
+    allow_no_auth = bool(current_app.config.get("DEV_ALLOW_NO_AUTH", settings.dev_allow_no_auth))
+    if not expected_pw:
+        if allow_no_auth:
+            return None
+        return Response(
+            "Dashboard authentication is required. Set DASHBOARD_PASSWORD or explicitly set DEV_ALLOW_NO_AUTH=true for local development.",
+            503,
+            mimetype="text/plain",
+        )
     hdr = request.headers.get("Authorization", "")
     if hdr.startswith("Basic "):
         try:
-            _, _, pw = base64.b64decode(hdr[6:]).decode().partition(":")
-            if hmac.compare_digest(pw, settings.dashboard_password):
+            _, _, pw = base64.b64decode(hdr[6:]).decode("utf-8").partition(":")
+            if hmac.compare_digest(pw, expected_pw):
                 return None
         except Exception:  # noqa: BLE001
             pass

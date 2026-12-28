@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 import pandas as pd
 
 from src.config import settings
 from src.explain import compute_severity, explain_single_prediction, extract_ioc_findings
 from src.features import DEFAULT_CATEGORIES, NSL_KDD_FEATURES
+from src.model_integrity import safe_joblib_load
 from src.preprocess import normalize_input_df
 
 
@@ -27,7 +27,7 @@ class ThreatInferenceEngine:
             raise FileNotFoundError(
                 f"Trained model bundle not found at {self.bundle_path}. Run `python -m src.train` first."
             )
-        bundle = joblib.load(self.bundle_path)
+        bundle = safe_joblib_load(self.bundle_path, metadata_path=self.metadata_path)
         self.preprocessor = bundle["preprocessor"]
         self.feature_names: list[str] = bundle["feature_names"]
         self.models: dict[str, Any] = bundle["models"]

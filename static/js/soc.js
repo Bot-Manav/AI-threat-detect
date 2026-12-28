@@ -206,7 +206,7 @@
             try {
                 const response = await fetch("/api/v1/predict", {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: { "Content-Type": "application/json", "X-Requested-With": "soc-dashboard" },
                     body: JSON.stringify(payload),
                 });
                 const data = await response.json();
@@ -269,7 +269,11 @@
                 fd.append("file", batchFileInput.files[0]);
 
                 try {
-                    const resp = await fetch("/api/v1/predict/batch", { method: "POST", body: fd });
+                    const resp = await fetch("/api/v1/predict/batch", {
+                        method: "POST",
+                        headers: { "X-Requested-With": "soc-dashboard" },
+                        body: fd,
+                    });
                     const data = await resp.json();
                     if (!resp.ok || data.success === false) {
                         throw new Error(data.error || "Batch triage failed.");
@@ -355,7 +359,7 @@
             try {
                 const resp = await fetch(`/api/v1/alerts/${encodeURIComponent(id)}`, {
                     method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
+                    headers: { "Content-Type": "application/json", "X-Requested-With": "soc-dashboard" },
                     body: JSON.stringify({ status }),
                 });
                 if (!resp.ok) throw new Error("Failed to update status");
@@ -374,6 +378,7 @@
             try {
                 const resp = await fetch(`/api/v1/alerts/${encodeURIComponent(id)}`, {
                     method: "DELETE",
+                    headers: { "X-Requested-With": "soc-dashboard" },
                 });
                 if (resp.ok) {
                     const row = document.querySelector(`[data-alert-row="${id}"]`);

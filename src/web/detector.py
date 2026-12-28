@@ -8,10 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 
 from src.config import settings
+from src.model_integrity import safe_joblib_load
 from src.web.http_event import HttpEvent
 from src.web.ml_features import NUMERIC_NAMES, numeric_features, numeric_matrix, payload_text
 from src.web.signatures import Hit, combine_weights, dominant_category, scan_event
@@ -150,7 +150,7 @@ class WebThreatDetector:
             self.thresholds: dict[str, float] = {"balanced": 0.8}
             self.version = "rules-only"
             return
-        b = joblib.load(self.bundle_path)
+        b = safe_joblib_load(self.bundle_path, metadata_path=settings.model_dir / META_NAME)
         self.vec = b["vectorizer"]
         self.text_clf = b["text_clf"]
         self.family_clf = b.get("family_clf")

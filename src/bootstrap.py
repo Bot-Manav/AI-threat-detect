@@ -47,13 +47,13 @@ def _load_fetcher():
     return mod
 
 
-def _loads(path: Path) -> bool:
-    """True if the bundle exists and actually deserialises (catches truncated / CRLF-mangled / version-skewed files)."""
+def _loads(path: Path, metadata_path: Path | None = None) -> bool:
+    """True if the bundle exists, passes integrity check (if checksum present/required), and deserialises."""
     if not path.exists():
         return False
     try:
-        import joblib
-        joblib.load(path)
+        from src.model_integrity import safe_joblib_load
+        safe_joblib_load(path, metadata_path=metadata_path)
         return True
     except Exception as exc:  # noqa: BLE001
         _say(f"  ! {path.name} exists but cannot be loaded ({type(exc).__name__}); it will be rebuilt.")
@@ -90,8 +90,9 @@ def fetch_data(refresh: bool = False) -> None:
 
 def ensure_ready(retrain: bool = False, refresh_data: bool = False) -> None:
     t0 = time.time()
-    need_flow = retrain or refresh_data or not _loads(FLOW_BUNDLE)
-    need_web = retrain or refresh_data or not _loads(WEB_BUNDLE_PATH)
+    from src.web.detector import META_NAME as WEB_META
+    need_flow = retrain or refresh_data or not _loads(FLOW_BUNDLE, settings.metadata_path)
+    need_web = retrain or refresh_data or not _loads(WEB_BUNDLE_PATH, settings.model_dir / WEB_META)
     intel_ok = (settings.data_dir / "intel" / "geo_v4.npz").exists() and (settings.data_dir / "map" / "world.json").exists()
     if not (need_flow or need_web) and intel_ok and not refresh_data:
         return                                      # everything present: start immediately

@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "host"}
+SOC_STRIP_HEADERS = {"x-demo-ip", "cookie", "authorization", "proxy-authorization", "x-api-key"}
 OUT: "queue.Queue[dict]" = queue.Queue(maxsize=2000)
 
 
@@ -74,7 +75,7 @@ def make_handler(target: str, demo_ip: bool):
             self.end_headers()
             self.wfile.write(data)
             ev = {"method": self.command, "url": self.path, "client_ip": ip, "host": self.headers.get("Host", parts.netloc), "status": status,
-                  "headers": {k.lower(): v for k, v in self.headers.items() if k.lower() not in ("x-demo-ip",)}}
+                  "headers": {k.lower(): v for k, v in self.headers.items() if k.lower() not in SOC_STRIP_HEADERS}}
             if body:
                 ev["body"] = body[:8192].decode("utf-8", "replace")
             try:

@@ -29,6 +29,7 @@ from xgboost import XGBClassifier
 from src.config import settings
 from src.data_loader import add_target_columns, ensure_datasets
 from src.features import CATEGORICAL_FEATURES, NSL_KDD_FEATURES
+from src.model_integrity import write_checksum
 from src.preprocess import build_preprocessor, get_transformed_feature_names
 
 ENSEMBLE_WEIGHTS: dict[str, float] = {
@@ -218,11 +219,13 @@ def train_and_benchmark() -> dict[str, Any]:
         "categorical_vocab": categorical_vocab,
     }
     joblib.dump(bundle, settings.model_bundle_path, compress=3)
+    bundle_sha256 = write_checksum(settings.model_bundle_path)
 
     metadata = {
         "version": "2.0.0",
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "dataset_source": source,
+        "bundle_sha256": bundle_sha256,
         "train_rows": int(len(X_tr)),
         "val_rows": int(len(X_val)),
         "test_rows": int(len(test_df)) if test_df is not None else 0,

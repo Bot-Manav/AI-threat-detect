@@ -51,7 +51,8 @@ class Settings:
     store_benign_rate: float = float(os.environ.get("STORE_BENIGN_RATE", "1.0"))         # share of clean requests kept (1.0 = every request is listed under All Requests)
     max_benign_rows: int = int(os.environ.get("MAX_BENIGN_ROWS", "200000"))             # oldest clean, unreviewed requests are trimmed beyond this
     retention_days: int = int(os.environ.get("RETENTION_DAYS", "30"))
-    dashboard_password: str = os.environ.get("DASHBOARD_PASSWORD", "")                  # empty = no login (default)
+    dashboard_password: str = os.environ.get("DASHBOARD_PASSWORD", "")                  # required unless DEV_ALLOW_NO_AUTH=true
+    dev_allow_no_auth: bool = os.environ.get("DEV_ALLOW_NO_AUTH", "false").lower() in {"1", "true", "yes"}
     brute_force_per_min: int = int(os.environ.get("BRUTE_FORCE_PER_MIN", "10"))
     flood_per_min: int = int(os.environ.get("FLOOD_PER_MIN", "300"))
     ml_learning_requests: int = int(os.environ.get("ML_LEARNING_REQUESTS", "1000"))     # clean requests before ML may alert on a new site (0 = off)

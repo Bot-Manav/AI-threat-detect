@@ -11,9 +11,10 @@ python -m src.deploy                      # first run fetches data + trains both
 Open **Sites & Setup**, create a site (`xyz.com`) and copy the API key — it is shown **once**; only its SHA-256 is stored.
 The "Send test attacks" button pushes known-bad requests through the real pipeline to prove the chain works.
 
-**No login (as requested):** the dashboard binds to `127.0.0.1`. If you expose it, put it behind a VPN / SSH tunnel / nginx
-basic-auth, or set `DASHBOARD_PASSWORD` (HTTP Basic, off by default). Ingest endpoints always need the site key.
-State-changing dashboard calls require the `X-Requested-With: soc-dashboard` header (CSRF defence).
+**Authentication (fail-closed by default):** the dashboard binds to `127.0.0.1` and requires `DASHBOARD_PASSWORD`
+(HTTP Basic) unless you explicitly set `DEV_ALLOW_NO_AUTH=true` for local development. Ingest endpoints always need the site key
+via `X-Api-Key` or `Authorization: Bearer` header (query-string `?key=` is rejected).
+State-changing dashboard calls (including flow prediction and alert routes) require the `X-Requested-With: soc-dashboard` header (CSRF defence).
 
 ## 2a. nginx (recommended, direct + fast)
 Add to the site's `server {}` (Sites & Setup shows this pre-filled with your key):
