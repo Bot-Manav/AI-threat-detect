@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block title %}Data &amp; Training · AI threat detect{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1 class="page-title">Analyst data &amp; model training</h1>
+        <p class="page-subtitle">Submit collected requests or attack samples directly into <code class="mono">{{ stats.path }}</code>, then re-train and activate the live web threat model.</p>
+    </div>
+    <div class="head-tools">
+        <span class="badge {{ 'badge-high' if retrain.state == 'running' else 'badge-low' if retrain.state == 'succeeded' else 'badge-critical' if retrain.state == 'failed' else 'badge-info' }}" id="retrainBadge">{{ retrain.state|upper }}</span>
+        <a class="btn-secondary" href="{{ url_for('web.custom_data_export') }}">Export JSONL</a>
+    </div>
+</div>
+
+<div class="error-banner hidden" id="cdErr" role="alert"></div>
+<div class="ok-banner hidden" id="cdOk" role="status" aria-live="polite"></div>
+
+<section class="kpi-strip kpi-strip-4">
+    <div class="kpi-card">
+        <div class="kpi-label">Custom samples</div>
+        <div class="kpi-value" id="cdTotal">{{ stats.total }}</div>
+        <div class="kpi-meta" id="cdSplit">{{ stats.malicious }} malicious · {{ stats.benign }} benign</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Pending re-train</div>
+        <div class="kpi-value" id="cdPending">{{ stats.pending_retrain }}</div>
+        <div class="kpi-meta">added since last model build</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Active model</div>
+        <div class="kpi-value" id="cdModelVer">{% if meta %}v{{ meta.version }}{% else %}Rules{% endif %}</div>
+        <div class="kpi-meta" id="cdModelRows">{% if meta %}{{ "{:,}".format(meta.rows) }} training rows{% else %}No ML bundle loaded{% endif %}</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">Validation AUC</div>
+        <div class="kpi-value" id="cdModelAuc">{% if meta and meta.validation_in_distribution %}{{ "%.4f"|format(meta.validation_in_distribution.auc) }}{% else %}—{% endif %}</div>
+        <div class="kpi-meta" id="cdModelMetrics">{% if meta and meta.validation_in_distribution %}recall {{ (meta.validation_in_distribution.recall * 100)|round(1) }}% · FPR {{ (meta.validation_in_distribution.fpr * 100)|round(2) }}%{% else %}in-distribution holdout{% endif %}</div>
+    </div>
+</section>
+
+<div class="traffic-grid" id="dataWorkspace">
+    <section class="panel">
+        <div class="panel-header">
+            <h2 class="panel-title">1 · Add collected data</h2>
+            <div class="mode-tabs" role="tablist" aria-label="Entry mode">
+                <button class="tab-btn active" type="button" data-dmode="single" role="tab" aria-selected="true">Single request</button>
+                <button class="tab-btn" type="button" data-dmode="bulk" role="tab" aria-selected="false">Bulk paste</button>
+                <button class="tab-btn" type="button" data-dmode="upload" role="tab" aria-selected="false">Upload file</button>
+            </div>
+        </div>
+        <div class="panel-body">
+            <!-- Single Request Form -->
+            <form id="singleDataForm" autocomplete="off">
+                <div class="data-form-grid">
+                    <div class="field-group">
+                        <label class="field-label" for="sdLabel">Label</label>
+                        <select class="field-control" id="sdLabel">
+                            <option value="1">Malicious (attack)</option>
+                            <option value="0">Benign (normal)</option>
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="sdFamily">Attack family</label>
+                        <select class="field-control" id="sdFamily">
+                            {% for f in families %}<option value="{{ f }}" {{ 'selected' if f == 'anomalous' }}>{{ f }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="sdMethod">Method</label>
+                        <select class="field-control" id="sdMethod">
+                            {% for m in methods %}<option value="{{ m }}">{{ m }}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="field-group" style="margin-top:12px">
+                    <label class="field-label" for="sdUrl">Request URL / path &amp; query <span class="field-code">required</span></label>
+                    <input class="field-control" id="sdUrl" maxlength="2000" placeholder="/search?q=..." required />
+                    <span class="field-hint">Relative path with query string (e.g. <code>/api/items?id=42</code>) or full URL. Avoid pasting live credentials, tokens, or PII.</span>
+                </div>
+                <div class="data-form-grid data-form-grid-2" style="margin-top:12px">
+                    <div class="field-group">
+                        <label class="field-label" for="sdBody">Request body <span class="field-code">optional</span></label>
+                        <textarea class="field-control" id="sdBody" rows="2" maxlength="8192" placeholder="key=value or JSON body"></textarea>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="sdUa">User-Agent <span class="field-code">optional</span></label>
+                        <input class="field-control" id="sdUa" maxlength="512" placeholder="Mozilla/5.0 ..." />
+                        <label class="field-label" for="sdNote" style="margin-top:6px">Analyst note <span class="field-code">optional</span></label>
+                        <input class="field-control" id="sdNote" maxlength="300" placeholder="Source, ticket ID, or context" />
+                    </div>
+                </div>
+                <div class="form-actions">
+                    <span class="field-hint">Stored atomically under <code class="mono">{{ stats.path }}</code></span>
+                    <button class="btn-primary" type="submit" id="sdSubmit">Add to dataset</button>
+                </div>
+            </form>
+
+            <!-- Bulk Paste Form -->
+            <form id="bulkDataForm" class="hidden" autocomplete="off">
+                <div class="data-form-grid">
+                    <div class="field-group">
+                        <label class="field-label" for="bdLabel">Default label</label>
+                        <select class="field-control" id="bdLabel">
+                            <option value="1">Malicious (attack)</option>
+                            <option value="0">Benign (normal)</option>
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="bdFamily">Default family</label>
+                        <select class="field-control" id="bdFamily">
+                            {% for f in families %}<option value="{{ f }}" {{ 'selected' if f == 'anomalous' }}>{{ f }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="bdFormat">Format</label>
+                        <select class="field-control" id="bdFormat">
+                            <option value="auto">Auto (URL lines / logs / JSONL)</option>
+                            <option value="lines">URL / query lines</option>
+                            <option value="log">nginx / Apache access logs</option>
+                            <option value="jsonl">JSONL records</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="field-group" style="margin-top:12px">
+                    <label class="field-label" for="bdText">Collected entries <span class="field-code">one per line · max 5,000</span></label>
+                    <textarea class="field-control" id="bdText" rows="6" placeholder="/path?param=value&#10;/another/endpoint?id=10" required></textarea>
+                    <span class="field-hint">Lines starting with <code>#</code> and blank lines are skipped. Duplicate samples are ignored automatically.</span>
+                </div>
+                <div class="field-group" style="margin-top:10px">
+                    <label class="field-label" for="bdNote">Batch note <span class="field-code">optional</span></label>
+                    <input class="field-control" id="bdNote" maxlength="300" placeholder="Campaign or collection source" />
+                </div>
+                <div class="form-actions">
+                    <span class="field-hint">Duplicates are deduplicated by content hash.</span>
+                    <button class="btn-primary" type="submit" id="bdSubmit">Add batch to dataset</button>
+                </div>
+            </form>
+
+            <!-- File Upload Form -->
+            <form id="uploadDataForm" class="hidden" autocomplete="off">
+                <div class="data-form-grid">
+                    <div class="field-group">
+                        <label class="field-label" for="udLabel">Default label</label>
+                        <select class="field-control" id="udLabel">
+                            <option value="1">Malicious (attack)</option>
+                            <option value="0">Benign (normal)</option>
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="udFamily">Default family</label>
+                        <select class="field-control" id="udFamily">
+                            {% for f in families %}<option value="{{ f }}" {{ 'selected' if f == 'anomalous' }}>{{ f }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="udMethod">Default method</label>
+                        <select class="field-control" id="udMethod">
+                            {% for m in methods %}<option value="{{ m }}">{{ m }}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="field-group" style="margin-top:12px">
+                    <label class="field-label" for="udFile">Dataset file <span class="field-code">.txt · .csv · .jsonl (max 2 MB)</span></label>
+                    <input class="field-control" id="udFile" type="file" accept=".txt,.csv,.jsonl,.ndjson" required />
+                    <span class="field-hint">CSV supports <code>url</code> or <code>payload</code>, optional <code>label</code>, <code>family</code>/<code>attack_type</code>, <code>method</code>, and <code>note</code> columns.</span>
+                </div>
+                <div class="field-group" style="margin-top:10px">
+                    <label class="field-label" for="udNote">Upload note <span class="field-code">optional</span></label>
+                    <input class="field-control" id="udNote" maxlength="300" placeholder="File provenance or date" />
+                </div>
+                <div class="form-actions">
+                    <span class="field-hint">Parsed server-side; capped at 5,000 rows per upload.</span>
+                    <button class="btn-primary" type="submit" id="udSubmit">Upload &amp; append</button>
+                </div>
+            </form>
+        </div>
+    </section>
+
+    <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">2 · Re-train &amp; run model</h2></div>
+        <div class="panel-body">
+            <div class="kv" id="modelSummaryKv">
+                <span>Status</span><b id="rtStateText">{{ retrain.message }}</b>
+                <span>Last trained</span><b class="mono" id="rtTrainedAt">{{ meta.trained_at if meta else 'never' }}</b>
+                <span>Custom rows in model</span><b class="mono" id="rtCustomInModel">{{ meta.analyst_custom_rows if meta else 0 }}</b>
+                <span>Feedback rows in model</span><b class="mono" id="rtFeedbackInModel">{{ meta.feedback_rows if meta else 0 }}</b>
+                <span>Data path</span><b class="mono">{{ stats.path }}</b>
+                <span>Weighting</span><b>analyst &amp; feedback &times;5</b>
+            </div>
+
+            <div class="train-progress hidden" id="rtProgress" aria-hidden="true"><i class="train-progress-bar"></i></div>
+            <div class="info-banner hidden" id="rtInfo" role="status" aria-live="polite"></div>
+
+            <div class="section-subhead" style="margin-top:14px">Training options</div>
+            <div class="train-opts">
+                <label class="check"><input type="checkbox" id="optFeedback" checked /> Include analyst TP/FP/FN feedback from DB</label>
+                <label class="check"><input type="checkbox" id="optExtra" checked /> Include extra corpora (HttpParams + FWAF)</label>
+            </div>
+
+            <div class="form-actions" style="flex-wrap:wrap;justify-content:flex-start;gap:10px">
+                <button class="btn-primary" type="button" id="retrainBtn">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                    Re-train &amp; run model
+                </button>
+                <button class="btn-secondary" type="button" id="scoreBtn">Run model on data</button>
+            </div>
+            <p class="field-hint" style="margin-top:10px">Re-training runs in the background, updates the model checksum and metadata, hot-reloads the live detector with zero restart, and automatically scores your collected samples below.</p>
+
+            <div class="section-subhead" style="margin-top:14px">Source breakdown (active model)</div>
+            <div id="sourceBars" class="bar-list"></div>
+        </div>
+    </section>
+</div>
+
+<section class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Collected analyst data</h2>
+        <span class="muted-cell" id="cdScoreSummary" style="padding:0"></span>
+    </div>
+    <div class="panel-body" style="padding-bottom:6px">
+        <div class="filter-bar" role="search" style="margin:0">
+            <div class="seg" id="cdLabelSeg" role="group" aria-label="Filter by label">
+                <button type="button" data-l="" class="active">All</button>
+                <button type="button" data-l="1">Malicious</button>
+                <button type="button" data-l="0">Benign</button>
+            </div>
+            <select id="cdFamFilter" aria-label="Filter by family">
+                <option value="">All families</option>
+                {% for f in families %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
+            </select>
+            <input id="cdSearch" type="search" placeholder="Search URL, body, or note" aria-label="Search custom data" maxlength="100" />
+            <button class="btn-secondary" type="button" id="cdRefresh">Refresh</button>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table class="soc-table" id="cdTable">
+            <thead>
+                <tr>
+                    <th>Added</th>
+                    <th>Label</th>
+                    <th>Family</th>
+                    <th>Method</th>
+                    <th>Request URL / Payload</th>
+                    <th>Note</th>
+                    <th>Model verdict</th>
+                    <th>Risk</th>
+                    <th style="text-align:right">Action</th>
+                </tr>
+            </thead>
+            <tbody id="cdBody"><tr><td colspan="9" class="muted-cell">Loading…</td></tr></tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}
+
+{% block head_extra %}<script src="{{ url_for('static', filename='js/web.js') }}" defer></script>{% endblock %}

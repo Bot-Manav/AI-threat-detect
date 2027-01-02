@@ -1,12 +1,14 @@
 """Train and honestly evaluate the web-request threat model.
 
-    python -m src.web.train_web              # train production bundle (+ quick metrics)
+    python -m src.web.train_web              # train bundle on ALL available datasets (core + extra + PaTT)
     python -m src.web.train_web --evaluate   # also run the cross-source generalisation study
     python -m src.web.train_web --feedback   # also fold in analyst TP/FP labels from the database
+    python -m src.web.train_web --no-extra   # core datasets only (CSIC + ECML + SecLists/fuzzdb)
 
-Training mix: CSIC 2010 + ECML/PKDD 2007 + synthetic modern benign traffic (with hard negatives such as
-"O'Brien" or "union station") + SecLists/fuzzdb payloads injected into realistic requests.
-Run `python scripts/fetch_datasets.py` first.
+Training mix (default): CSIC 2010 + ECML/PKDD 2007 + Morzeux/HttpParamsDataset + FWAF
+(goodqueries/badqueries) + synthetic modern benign traffic (with hard negatives) +
+SecLists/fuzzdb/PayloadsAllTheThings payloads injected into realistic requests.
+`python -m src.deploy` fetches everything and runs this automatically.
 """
 from __future__ import annotations
 
@@ -24,11 +26,11 @@ import lightgbm as lgb
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import SGDClassifier
-from sklearn.metrics import average_precision_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import GroupKFold, StratifiedKFold, train_test_split
 
 from src.config import settings
-from src.model_integrity import write_checksum
+from src.security import atomic_joblib_dump, atomic_write_text, update_model_checksum
 from src.web.datasets import Labelled, inject_payloads, load_labelled, load_payload_files, synth_benign
 from src.web.detector import BUNDLE_NAME, META_NAME, PROFILES
 from src.web.http_event import HttpEvent
@@ -36,8 +38,9 @@ from src.web.ml_features import NUMERIC_NAMES, numeric_features, numeric_matrix,
 from src.web.signatures import scan_event
 
 log = logging.getLogger("train_web")
-VERSION = "3.0.0"
+VERSION = "3.3.0"
 CSIC_ANOMALOUS_WEIGHT = 0.4      # CSIC "anomalous" mixes real attacks with typos/tampering: down-weight
+ANALYST_CUSTOM_WEIGHT = 5.0      # Up-weight analyst-collected data so new samples move the boundary
 PAYLOAD_CAP_PER_FILE = 1500      # SecLists commix alone has 8k lines; cap so one list cannot dominate
 
 
@@ -56,9 +59,9 @@ def featurize(events: list[HttpEvent]) -> tuple[list[str], np.ndarray]:
     return [r[0] for r in res], numeric_matrix([r[1] for r in res])
 
 
-def build_dataset(seed: int = 3) -> tuple[list[Labelled], list[str]]:
+def build_dataset(seed: int = 3, include_extra: bool = True) -> tuple[list[Labelled], list[str]]:
     """All labelled requests; each carries .source so evaluation can hold sources out."""
-    items = load_labelled()
+    items = load_labelled(include_extra=include_extra)
     if not items:
         raise SystemExit("No datasets found. Run: python scripts/fetch_datasets.py")
     items += [Labelled(e, 0, "normal", "synthetic") for e in synth_benign(40000, seed=seed + 20)]
@@ -88,16 +91,21 @@ def _sgd(multiclass: bool = False) -> SGDClassifier:
                          class_weight=None if multiclass else "balanced", random_state=0)
 
 
-def fit_models(texts: list[str], X_num: np.ndarray, y: np.ndarray, fam: np.ndarray, w: np.ndarray) -> dict[str, Any]:
+def fit_models(texts: list[str], X_num: np.ndarray, y: np.ndarray, fam: np.ndarray, w: np.ndarray,
+               groups: np.ndarray | None = None) -> dict[str, Any]:
     vec = TfidfVectorizer(analyzer="char", ngram_range=(2, 5), min_df=3, max_features=250_000,
                           sublinear_tf=True, dtype=np.float32, lowercase=False)
     Xt = vec.fit_transform(texts)
     oof = np.zeros(len(y))
-    for a, b in StratifiedKFold(3, shuffle=True, random_state=0).split(Xt, y):
+    if groups is not None and len(set(groups.tolist())) >= 3:
+        splitter = GroupKFold(n_splits=3).split(Xt, y, groups)
+    else:
+        splitter = StratifiedKFold(3, shuffle=True, random_state=0).split(Xt, y)
+    for a, b in splitter:
         oof[b] = _sgd().fit(Xt[a], y[a], sample_weight=w[a]).predict_proba(Xt[b])[:, 1]
     text_clf = _sgd().fit(Xt, y, sample_weight=w)
     stacker = lgb.LGBMClassifier(n_estimators=250, num_leaves=31, learning_rate=0.06, subsample=0.8,
-                                 subsample_freq=1, colsample_bytree=0.8, n_jobs=2, verbose=-1, random_state=0)
+                                 subsample_freq=1, colsample_bytree=0.8, n_jobs=settings.n_jobs, verbose=-1, random_state=0)
     stacker.fit(np.column_stack([X_num, oof]), y, sample_weight=w)
     # attack-family classifier (used only to label ML-only detections)
     atk = np.where(y == 1)[0]
@@ -111,21 +119,45 @@ def predict(models: dict[str, Any], texts: list[str], X_num: np.ndarray) -> tupl
     return pt, models["stacker"].predict_proba(np.column_stack([X_num, pt]))[:, 1]
 
 
+def _expected_calibration_error(y: np.ndarray, p: np.ndarray, n_bins: int = 10) -> float:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    n = len(y)
+    if n == 0:
+        return 0.0
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i + 1]
+        mk = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
+        if np.any(mk):
+            ece += (float(mk.sum()) / n) * abs(float(p[mk].mean()) - float(y[mk].mean()))
+    return round(float(ece), 4)
+
+
 def _metrics(y: np.ndarray, p: np.ndarray, thr: float) -> dict[str, float]:
-    pred = p >= thr
+    p_clip = np.clip(p, 0.0, 1.0)
+    pred = p_clip >= thr
     tp = int((pred & (y == 1)).sum()); fp = int((pred & (y == 0)).sum())
     fn = int((~pred & (y == 1)).sum()); tn = int((~pred & (y == 0)).sum())
-    return {"auc": round(float(roc_auc_score(y, p)), 4), "ap": round(float(average_precision_score(y, p)), 4),
-            "recall": round(tp / max(tp + fn, 1), 4), "precision": round(tp / max(tp + fp, 1), 4),
-            "fpr": round(fp / max(fp + tn, 1), 5), "n": int(len(y))}
+    return {
+        "auc": round(float(roc_auc_score(y, p_clip)), 4),
+        "ap": round(float(average_precision_score(y, p_clip)), 4),
+        "recall": round(tp / max(tp + fn, 1), 4),
+        "precision": round(tp / max(tp + fp, 1), 4),
+        "fpr": round(fp / max(fp + tn, 1), 5),
+        "brier": round(float(brier_score_loss(y, p_clip)), 4),
+        "ece": _expected_calibration_error(y, p_clip),
+        "n": int(len(y)),
+    }
 
 
 def evaluate_generalisation(items: list[Labelled], texts, X_num, y, fam, src, w) -> dict[str, Any]:
     """Leave-one-source-out study. This is the number to trust for 'a site the model has never seen'."""
     out: dict[str, Any] = {}
     sig = X_num[:, NUMERIC_NAMES.index("sig_score")]
-    for held in ("csic", "ecml"):
+    for held in ("csic", "ecml", "httpparams", "fwaf"):
         te = np.where(src == held)[0]
+        if len(te) == 0:
+            continue
         tr = np.where(src != held)[0]
         m = fit_models([texts[i] for i in tr], X_num[tr], y[tr], fam[tr], w[tr])
         _, p = predict(m, [texts[i] for i in te], X_num[te])
@@ -156,31 +188,51 @@ def evaluate_generalisation(items: list[Labelled], texts, X_num, y, fam, src, w)
     return out
 
 
-def run(evaluate: bool = False, use_feedback: bool = False) -> dict[str, Any]:
+def run(evaluate: bool = False, use_feedback: bool = False, include_extra: bool = True) -> dict[str, Any]:
     t0 = time.time()
-    items, payload_ids = build_dataset()
+    items, payload_ids = build_dataset(include_extra=include_extra)
     if use_feedback:
         from src.web.retrain import feedback_items
         fb = feedback_items()
         log.info("adding %d analyst-labelled requests", len(fb))
         items += fb
-    log.info("dataset: %s", dict(Counter(i.source.split(":")[0] for i in items)))
+    source_counts = dict(Counter(i.source.split(":")[0] for i in items))
+    log.info("dataset: %s", source_counts)
     texts, X_num = featurize([i.event for i in items])
     y = np.array([i.label for i in items]); fam = np.array([i.family for i in items]); src = np.array([i.source for i in items])
     w = np.ones(len(y))
     w[(src == "csic") & (y == 1)] = CSIC_ANOMALOUS_WEIGHT
     w[src == "feedback"] = 5.0
+    w[src == "analyst_custom"] = ANALYST_CUSTOM_WEIGHT
     log.info("featurised %d requests in %.0fs", len(y), time.time() - t0)
 
-    metadata: dict[str, Any] = {"version": VERSION, "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                "rows": int(len(y)), "sources": dict(Counter(i.source.split(":")[0] for i in items)),
-                                "payload_files": payload_ids}
+    metadata: dict[str, Any] = {
+        "version": VERSION,
+        "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "rows": int(len(y)),
+        "sources": source_counts,
+        "analyst_custom_rows": int(source_counts.get("analyst_custom", 0)),
+        "feedback_rows": int(source_counts.get("feedback", 0)),
+        "extra_datasets_included": bool(include_extra),
+        "payload_files": payload_ids,
+    }
     if evaluate:
         metadata["generalisation"] = evaluate_generalisation(items, texts, X_num, y, fam, src, w)
 
     # Random split: pick alert thresholds from clean validation traffic, report in-distribution scores.
+    # Group rare (source, label) strata (<2 rows, e.g. a single newly added analyst sample) so split never fails.
     idx = np.arange(len(y))
-    tr, va = train_test_split(idx, test_size=0.15, stratify=np.array([f"{s.split(':')[0]}{l}" for s, l in zip(src, y)]), random_state=0)
+    raw_strata = np.array([f"{s.split(':')[0]}{l}" for s, l in zip(src, y)])
+    strata_counts = Counter(raw_strata.tolist())
+    grouped_strata = np.array([st if strata_counts[st] >= 2 else f"rare{l}" for st, l in zip(raw_strata, y)])
+    grouped_counts = Counter(grouped_strata.tolist())
+    if all(c >= 2 for c in grouped_counts.values()):
+        strat = grouped_strata
+    elif min(Counter(y.tolist()).values()) >= 2:
+        strat = y
+    else:
+        strat = None
+    tr, va = train_test_split(idx, test_size=0.15, stratify=strat, random_state=0)
     m_val = fit_models([texts[i] for i in tr], X_num[tr], y[tr], fam[tr], w[tr])
     _, pv = predict(m_val, [texts[i] for i in va], X_num[va])
     ben = pv[(y[va] == 0)]
@@ -196,12 +248,12 @@ def run(evaluate: bool = False, use_feedback: bool = False) -> dict[str, Any]:
 
     final = fit_models(texts, X_num, y, fam, w)
     bundle = {**final, "thresholds": thresholds, "version": VERSION, "numeric_names": NUMERIC_NAMES}
-    settings.model_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = settings.model_dir / BUNDLE_NAME
-    joblib.dump(bundle, bundle_path, compress=3)
-    metadata["bundle_sha256"] = write_checksum(bundle_path)
-    (settings.model_dir / META_NAME).write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    log.info("saved %s (%.1fs total)", settings.model_dir / BUNDLE_NAME, time.time() - t0)
+    atomic_joblib_dump(bundle, bundle_path, compress=3)
+    metadata["artifact_sha256"] = update_model_checksum(bundle_path, settings.model_dir)
+    metadata["calibration_note"] = "Class-weighted SGD + uncalibrated LightGBM stacker; inspect Brier/ECE and per-source holdouts."
+    atomic_write_text(settings.model_dir / META_NAME, json.dumps(metadata, indent=2) + "\n")
+    log.info("saved %s (%.1fs total)", bundle_path, time.time() - t0)
     return metadata
 
 
@@ -210,5 +262,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--evaluate", action="store_true", help="run leave-one-source-out generalisation study (slow)")
     ap.add_argument("--feedback", action="store_true", help="include analyst true/false-positive labels")
+    ap.add_argument("--no-extra", action="store_true", help="train on core datasets only (skip HttpParamsDataset/FWAF)")
     a = ap.parse_args()
-    print(json.dumps(run(a.evaluate, a.feedback), indent=2))
+    print(json.dumps(run(a.evaluate, a.feedback, include_extra=not a.no_extra), indent=2))

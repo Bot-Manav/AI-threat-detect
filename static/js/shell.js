@@ -22,8 +22,11 @@
         return n;
     }
     async function api(url) {
-        const r = await fetch(url, { headers: { "X-Requested-With": "soc-dashboard" } });
-        const j = await r.json();
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        const headers = { "X-Requested-With": "soc-dashboard" };
+        if (meta && meta.content) headers["X-CSRF-Token"] = meta.content;
+        const r = await fetch(url, { headers });
+        const j = await r.json().catch(() => ({ success: false, error: "Bad response" }));
         if (!r.ok || j.success === false) throw new Error(j.error || `HTTP ${r.status}`);
         return j;
     }
@@ -75,7 +78,11 @@
     $("bellBtn")?.addEventListener("click", () => { const open = narrowRail() ? root.classList.contains("rail-open") : !root.classList.contains("no-rail"); toggleRail(!open); $("bellPip").hidden = true; store.set("soc-bell-seen", String(Date.now() / 1000)); });
     $("scrim")?.addEventListener("click", () => root.classList.remove("side-open", "rail-open"));
     document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") root.classList.remove("side-open", "rail-open");
+        if (e.key === "Escape") {
+            root.classList.remove("side-open", "rail-open");
+            const drawer = $("detail");
+            if (drawer && !drawer.classList.contains("hidden")) drawer.classList.add("hidden");
+        }
         if (e.key === "/" && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) { e.preventDefault(); $("topQ")?.focus(); }
     });
     const grp = $("toolsGroup");
@@ -94,7 +101,7 @@
     function paintNotes(events) {
         const ul = $("railNotes"); if (!ul) return; ul.replaceChildren();
         if (!events.length) { ul.append(el("li", { class: "rail-empty", text: "No high-severity alerts." })); return; }
-        events.forEach((e) => ul.append(el("li", {}, el("a", { class: "feed-item", href: `/requests?open=${e.id}` },
+        events.forEach((e) => ul.append(el("li", {}, el("a", { class: "feed-item", href: `/requests?open=${encodeURIComponent(e.id)}` },
             el("span", { class: `fi-ico ${sevIco(e.severity)}`, text: e.severity === "CRITICAL" ? "!!" : "!" }),
             el("span", { class: "fi-main" }, el("b", { text: `${e.category} from ${e.client_ip || "?"}` }), el("span", { text: `${ago(e.ts)} · ${trunc(e.url, 38)}` }))))));
     }
@@ -102,7 +109,7 @@
         const ul = $("railActs"); if (!ul) return; ul.replaceChildren();
         if (!acts.length) { ul.append(el("li", { class: "rail-empty", text: "Analyst actions will show up here." })); return; }
         acts.slice(0, 8).forEach((a) => ul.append(el("li", { class: "feed-item" },
-            el("span", { class: `fi-ico ${a.kind === "mark" ? "ok" : a.kind === "block" ? "crit" : ""}`, text: { mark: "✓", block: "⛔", unblock: "↺", incident: "#", site: "+" }[a.kind] || "•" }),
+            el("span", { class: `fi-ico ${a.kind === "mark" ? "ok" : a.kind === "block" ? "crit" : ""}`, text: { mark: "✓", block: "⛔", unblock: "↺", incident: "#", site: "+", custom_data: "⊞", retrain: "↻" }[a.kind] || "•" }),
             el("span", { class: "fi-main" }, el("b", { text: trunc(a.text, 70), title: a.text }), el("span", { text: ago(a.ts) })))));
     }
     function paintAtk(rows) {
@@ -112,8 +119,10 @@
             el("span", { class: `fi-ico ${a.high ? "crit" : "high"}`, text: (a.country || "??").slice(0, 2) }),
             el("span", { class: "fi-main" }, el("b", { class: "mono", text: a.ip }), el("span", { text: `${a.events} events · ${a.blocked ? "blocked" : a.reputation}` }))))));
     }
-    let newestNote = 0;
+    let newestNote = 0, railBusy = false, helpBusy = false;
     async function pollRail() {
+        if (railBusy || document.hidden) return;
+        railBusy = true;
         const since = SOC.sinceParam();
         try {
             const [ev, ac, at] = await Promise.all([
@@ -126,10 +135,13 @@
                 newestNote = top;
             }
         } catch { /* transient: keep what is on screen */ }
+        finally { railBusy = false; }
     }
 
     /* ------------ getting-started checklist + nav badge ------------ */
     async function pollHelp() {
+        if (helpBusy || document.hidden) return;
+        helpBusy = true;
         try {
             const [sites, stats, ov] = await Promise.all([api("/api/v1/web/sites"), api("/api/v1/web/ai-stats"), api("/api/v1/web/overview?minutes=5")]);
             const active = sites.sites.filter((s) => s.active);
@@ -147,8 +159,10 @@
             const badge = $("navFlagged"), open = ov.kpi.open_threats;
             if (badge) { badge.hidden = !open; badge.textContent = open > 99 ? "99+" : open; }
         } catch { /* ignore */ }
+        finally { helpBusy = false; }
     }
     pollRail(); pollHelp();
     setInterval(pollRail, 8000); setInterval(pollHelp, 15000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) { pollRail(); pollHelp(); } });
     document.addEventListener("soc-refresh-help", pollHelp);
 })();

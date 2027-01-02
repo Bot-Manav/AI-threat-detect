@@ -56,11 +56,25 @@ def normalize_input_df(raw: pd.DataFrame | dict[str, Any] | list[dict[str, Any]]
 
     for cat in CATEGORICAL_FEATURES:
         df[cat] = df[cat].fillna(defaults[cat]).astype(str).str.strip()
+        if cat in ("protocol_type", "service"):
+            df[cat] = df[cat].str.lower()
+        elif cat == "flag":
+            df[cat] = df[cat].str.upper()
         df.loc[df[cat] == "", cat] = defaults[cat]
 
+    _rate_cols = {
+        "serror_rate", "srv_serror_rate", "rerror_rate", "srv_rerror_rate",
+        "same_srv_rate", "diff_srv_rate", "srv_diff_host_rate",
+        "dst_host_same_srv_rate", "dst_host_diff_srv_rate",
+        "dst_host_same_src_port_rate", "dst_host_srv_diff_host_rate",
+        "dst_host_serror_rate", "dst_host_srv_serror_rate",
+        "dst_host_rerror_rate", "dst_host_srv_rerror_rate",
+        "land", "logged_in", "is_host_login", "is_guest_login", "root_shell",
+    }
     for num_col in NUMERIC_BASE_FEATURES:
         df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(defaults[num_col])
-        df[num_col] = df[num_col].replace([np.inf, -np.inf], defaults[num_col]).clip(lower=0)
+        upper = 1.0 if num_col in _rate_cols else 1e12
+        df[num_col] = df[num_col].replace([np.inf, -np.inf], defaults[num_col]).clip(lower=0, upper=upper)
 
     return df
 
@@ -75,8 +89,8 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         df = normalize_input_df(X)
 
         duration = df["duration"].clip(lower=0)
-        src_bytes = df["src_bytes"].clip(lower=0)
-        dst_bytes = df["dst_bytes"].clip(lower=0)
+        src_bytes = df["src_bytes"].clip(lower=0, upper=1e12)
+        dst_bytes = df["dst_bytes"].clip(lower=0, upper=1e12)
 
         df["log_duration"] = np.log1p(duration)
         df["log_src_bytes"] = np.log1p(src_bytes)
@@ -172,7 +186,7 @@ def preprocess_dataframe(df: pd.DataFrame, label_col: str = "class") -> tuple[pd
     out = df.copy()
     encoders: dict[str, LabelEncoder] = {}
     for col in out.columns:
-        if out[col].dtype == "object":
+        if str(out[col].dtype) in ("object", "string", "category"):
             le = LabelEncoder()
             out[col] = le.fit_transform(out[col].astype(str))
             encoders[col] = le

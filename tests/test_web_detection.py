@@ -118,8 +118,15 @@ def test_profiles_change_thresholds_not_signature_hits():
 
 
 # ------------------------------------------------------------ log parsing ---
-def test_parse_combined_log_line():
+def test_parse_combined_log_line(monkeypatch):
+    from dataclasses import replace
+    from src.web import http_event
     line = '203.0.113.9 - - [12/Dec/2026:10:00:01 +0000] "GET /search?q=%27+OR+1%3D1-- HTTP/1.1" 200 512 "-" "sqlmap/1.7" "198.51.100.4"'
+    # Without TRUSTED_PROXIES, spoofable X-Forwarded-For MUST be ignored (keep peer IP)
+    e_untrusted = parse_log_line(line)
+    assert e_untrusted.method == "GET" and e_untrusted.status == 200 and e_untrusted.client_ip == "203.0.113.9"
+    # With TRUSTED_PROXIES trusting the proxy peer, the forwarded client IP IS resolved
+    monkeypatch.setattr(http_event, "settings", replace(http_event.settings, trusted_proxies="203.0.113.9/32"))
     e = parse_log_line(line)
     assert e.method == "GET" and e.status == 200 and e.client_ip == "198.51.100.4"
     assert e.user_agent.startswith("sqlmap") and e.ts and e.query.startswith("q=")

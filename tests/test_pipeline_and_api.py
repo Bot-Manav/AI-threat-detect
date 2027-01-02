@@ -56,15 +56,11 @@ def test_engine_batch_scoring_prioritizes_risk() -> None:
     assert scores == sorted(scores, reverse=True)
 
 
-CSRF = {"X-Requested-With": "soc-dashboard"}
-
-
 @pytest.fixture()
 def client(tmp_path: Path):
     db_file = tmp_path / "test_soc.db"
     app = create_app(db_path=db_file, engine=get_engine(), rate_limit_per_min=5)
     app.config["TESTING"] = True
-    app.config["DEV_ALLOW_NO_AUTH"] = True
     with app.test_client() as test_client:
         yield test_client
 
@@ -79,29 +75,42 @@ def test_pages_render_with_security_headers(client) -> None:
 
 
 def test_predict_persist_triage_and_rate_limit(client) -> None:
+    csrf = {"X-Requested-With": "soc-dashboard"}
+
+    # Missing CSRF rejected cleanly (Bug #12 fix)
+    assert client.post("/api/v1/predict", json=SCENARIO_PRESETS["dos_syn_flood"]["payload"]).status_code == 403
+
     # Invalid JSON rejected cleanly
-    bad = client.post("/api/v1/predict", data="not-json", content_type="application/json", headers=CSRF)
+    bad = client.post("/api/v1/predict", data="not-json", content_type="application/json", headers=csrf)
     assert bad.status_code == 400
 
     # Valid threat prediction persisted & triageable
-    resp = client.post("/api/v1/predict", json=SCENARIO_PRESETS["dos_syn_flood"]["payload"], headers=CSRF)
+    resp = client.post("/api/v1/predict", json=SCENARIO_PRESETS["dos_syn_flood"]["payload"], headers=csrf)
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["success"] is True
     assert body["prediction"] == [1]
     alert_id = body["alert_id"]
 
-    # Explanation page for specific alert loads
+    # Explanation page for specific alert loads and issues a per-session CSRF token
     exp_resp = client.get(f"/explanation/{alert_id}")
     assert exp_resp.status_code == 200
     assert b"TreeSHAP" in exp_resp.data
+    import re
+    m = re.search(rb'<meta name="csrf-token" content="([^"]+)"', exp_resp.data)
+    assert m, "csrf-token meta tag missing"
+    sess_csrf = {"X-CSRF-Token": m.group(1).decode("ascii")}
 
-    # Triage status update + delete
-    patch_resp = client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"}, headers=CSRF)
+    # Triage status update + delete require real session CSRF token once session is active (Bug #12 fix)
+    assert client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"}).status_code == 403
+    assert client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"}, headers=csrf).status_code == 403
+    assert client.delete(f"/api/v1/alerts/{alert_id}").status_code == 403
+
+    patch_resp = client.patch(f"/api/v1/alerts/{alert_id}", json={"status": "investigating"}, headers=sess_csrf)
     assert patch_resp.status_code == 200
     assert patch_resp.get_json()["status"] == "investigating"
 
-    del_resp = client.delete(f"/api/v1/alerts/{alert_id}", headers=CSRF)
+    del_resp = client.delete(f"/api/v1/alerts/{alert_id}", headers=sess_csrf)
     assert del_resp.status_code == 200
 
     # Batch CSV upload
@@ -110,19 +119,25 @@ def test_predict_persist_triage_and_rate_limit(client) -> None:
         SCENARIO_PRESETS["probe_portsweep"]["payload"],
     ])
     csv_bytes = df.to_csv(index=False).encode("utf-8")
+    assert client.post(
+        "/api/v1/predict/batch",
+        data={"file": (io.BytesIO(csv_bytes), "sample_flows.csv")},
+        content_type="multipart/form-data",
+    ).status_code == 403
     batch_resp = client.post(
         "/api/v1/predict/batch",
         data={"file": (io.BytesIO(csv_bytes), "sample_flows.csv")},
         content_type="multipart/form-data",
-        headers=CSRF,
+        headers=sess_csrf,
     )
     assert batch_resp.status_code == 200
     batch_json = batch_resp.get_json()
     assert batch_json["summary"]["total_flows"] == 2
     assert batch_json["summary"]["threats_detected"] >= 1
 
-    # Exceed rate limit (limit=5, we made 2 single + 1 batch = 3; 3 more -> 429)
+    # Exceed rate limit (limit=5, we made 2 single + 1 batch = 3; 2 more -> 200, 6th -> 429 + Retry-After)
     for _ in range(2):
-        assert client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=CSRF).status_code == 200
-    over = client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=CSRF)
+        assert client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=sess_csrf).status_code == 200
+    over = client.post("/api/v1/predict", json=SCENARIO_PRESETS["normal_https"]["payload"], headers=sess_csrf)
     assert over.status_code == 429
+    assert "Retry-After" in over.headers

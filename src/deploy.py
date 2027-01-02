@@ -2,23 +2,28 @@
 from __future__ import annotations
 
 import io
-import json
 import logging
 import os
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, session
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from src.config import settings
 from src.data_loader import NSL_KDD_TXT_COLUMNS
 from src.features import FEATURE_GROUPS, NSL_KDD_FEATURES, SCENARIO_PRESETS
 from src.predict import ThreatInferenceEngine, get_engine
+from src.security import (
+    get_or_create_csrf_token,
+    parse_trusted_networks,
+    resolve_client_ip,
+    verify_csrf_request,
+)
 from src.storage import (
     VALID_STATUSES,
     delete_alert,
@@ -38,21 +43,41 @@ logging.basicConfig(
 )
 logger = logging.getLogger("soc.api")
 
+_VALID_SEVERITIES = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW"})
+
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-client sliding-window rate limiter."""
+    """Thread-safe bounded per-client sliding-window rate limiter with idle-key eviction."""
 
-    def __init__(self, max_requests: int, window_seconds: int = 60) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+    def __init__(self, max_requests: int, window_seconds: int = 60, max_keys: int = 50_000) -> None:
+        self.max_requests = max(1, int(max_requests))
+        self.window_seconds = max(1, int(window_seconds))
+        self.max_keys = max(100, int(max_keys))
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = threading.Lock()
+        self._last_sweep = time.monotonic()
+
+    def _sweep_expired(self, cutoff: float, now: float) -> None:
+        if now - self._last_sweep < 30.0 and len(self._hits) < self.max_keys:
+            return
+        self._last_sweep = now
+        stale = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+        for k in stale:
+            self._hits.pop(k, None)
 
     def allow(self, client_key: str) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
-            q = self._hits[client_key]
+            self._sweep_expired(cutoff, now)
+            q = self._hits.get(client_key)
+            if q is None:
+                while len(self._hits) >= self.max_keys:
+                    self._hits.popitem(last=False)
+                q = deque()
+                self._hits[client_key] = q
+            else:
+                self._hits.move_to_end(client_key)
             while q and q[0] < cutoff:
                 q.popleft()
             if len(q) >= self.max_requests:
@@ -62,21 +87,31 @@ class SlidingWindowRateLimiter:
             return True, 0
 
 
-def _parse_uploaded_flows(file_storage) -> pd.DataFrame:
+def _parse_int_arg(raw: str | None, default: int, min_val: int, max_val: int, name: str) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer parameter '{name}'.") from exc
+    return max(min_val, min(val, max_val))
+
+
+def _parse_uploaded_flows(file_storage, max_rows: int = 5000) -> pd.DataFrame:
     filename = (file_storage.filename or "").lower()
     raw_bytes = file_storage.read()
     if not raw_bytes:
         raise ValueError("Uploaded file is empty.")
 
     if filename.endswith(".csv"):
-        df = pd.read_csv(io.BytesIO(raw_bytes))
+        df = pd.read_csv(io.BytesIO(raw_bytes), nrows=max_rows + 1)
         if df.shape[1] in (42, 43) and "protocol_type" not in df.columns:
-            df = pd.read_csv(io.BytesIO(raw_bytes), header=None)
+            df = pd.read_csv(io.BytesIO(raw_bytes), header=None, nrows=max_rows + 1)
             cols = NSL_KDD_TXT_COLUMNS if df.shape[1] == 43 else (NSL_KDD_FEATURES + ["class"])
             df.columns = cols
         return df
     if filename.endswith(".txt"):
-        df = pd.read_csv(io.BytesIO(raw_bytes), header=None)
+        df = pd.read_csv(io.BytesIO(raw_bytes), header=None, nrows=max_rows + 1)
         if df.shape[1] == 43:
             df.columns = NSL_KDD_TXT_COLUMNS
         elif df.shape[1] == 42:
@@ -91,9 +126,9 @@ def _parse_uploaded_flows(file_storage) -> pd.DataFrame:
 
         text_stream = io.StringIO(raw_bytes.decode("utf-8", errors="replace"))
         data, _ = arff.loadarff(text_stream)
-        df = pd.DataFrame(data)
+        df = pd.DataFrame(data[: max_rows + 1])
         for col in df.select_dtypes(include=["object"]).columns:
-            df[col] = df[col].apply(lambda x: x.decode("utf-8") if isinstance(x, bytes) else x)
+            df[col] = df[col].apply(lambda x: x.decode("utf-8", errors="replace") if isinstance(x, bytes) else x)
         return df
     raise ValueError("Unsupported file type. Upload a .csv, .txt, or .arff network flow file.")
 
@@ -111,28 +146,81 @@ def create_app(
     app.config["MAX_CONTENT_LENGTH"] = settings.max_upload_bytes
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    app.config["DASHBOARD_PASSWORD"] = settings.dashboard_password
-    app.config["DEV_ALLOW_NO_AUTH"] = settings.dev_allow_no_auth
+    app.config["SESSION_COOKIE_SECURE"] = settings.session_cookie_secure
+    if settings.trusted_hosts:
+        app.config["TRUSTED_HOSTS"] = list(settings.trusted_hosts)
+
+    if settings.ephemeral_secret_key:
+        logger.warning(
+            "SECRET_KEY is not set; using an ephemeral random key (sessions/CSRF tokens reset on restart)."
+        )
 
     target_db = db_path or settings.db_path
     init_db(target_db)
     from src.storage import set_default_db
     from src.web import api as web_api
     set_default_db(target_db)
+
+    trusted_nets = parse_trusted_networks(settings.trusted_proxies)
+    eff_limit = settings.rate_limit_per_min if rate_limit_per_min is None else max(1, int(rate_limit_per_min))
+    limiter = SlidingWindowRateLimiter(eff_limit)
+    ingest_limiter = SlidingWindowRateLimiter(settings.ingest_rate_limit_per_min)
+    auth_limiter = SlidingWindowRateLimiter(settings.auth_rate_limit_per_min)
+
+    app.config["SOC_DB_PATH"] = target_db
+    app.config["SOC_LIMITER"] = limiter
+    app.config["SOC_INGEST_LIMITER"] = ingest_limiter
+    app.config["SOC_AUTH_LIMITER"] = auth_limiter
+    app.config["SOC_TRUSTED_NETS"] = trusted_nets
+
+    def _client_ip() -> str:
+        return resolve_client_ip(
+            request.remote_addr,
+            request.headers,
+            trusted_nets,
+            trust_hops=settings.trusted_proxy_hops,
+        )
+
+    def _enforce_rate_limit(custom_limiter: SlidingWindowRateLimiter | None = None, bucket_suffix: str = ""):
+        active = custom_limiter or limiter
+        key = _client_ip() + (f":{bucket_suffix}" if bucket_suffix else "")
+        allowed, retry_after = active.allow(key)
+        if not allowed:
+            resp = jsonify({
+                "success": False,
+                "error": f"Rate limit exceeded. Retry in {retry_after}s.",
+            })
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+        return None
+
+    def _csrf_guard():
+        ok, msg = verify_csrf_request(request, session, settings.trusted_hosts)
+        if not ok:
+            return jsonify({"success": False, "error": msg}), 403
+        return None
+
     web_api.register(app)
-    _csrf_guard = web_api._csrf_guard
-    limiter = SlidingWindowRateLimiter(rate_limit_per_min or settings.rate_limit_per_min)
 
     def _get_engine() -> ThreatInferenceEngine:
         return engine or get_engine()
+
+    @app.context_processor
+    def inject_csrf_and_flags():
+        token = get_or_create_csrf_token(session)
+        return {
+            "csrf_token": token,
+            "offline_mode": settings.offline_mode,
+        }
 
     @app.after_request
     def apply_security_headers(response):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "script-src 'self' https://cdn.jsdelivr.net; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self' data:; "
             "img-src 'self' data:; "
             "connect-src 'self'; "
             "frame-ancestors 'none'; "
@@ -143,21 +231,15 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        if settings.enable_hsts or request.is_secure:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if request.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.errorhandler(RequestEntityTooLarge)
     def handle_file_too_large(_err):
         return jsonify({"success": False, "error": "Payload exceeds maximum allowed upload size."}), 413
-
-    def _enforce_rate_limit():
-        client_ip = request.remote_addr or "local"
-        allowed, retry_after = limiter.allow(client_ip)
-        if not allowed:
-            return jsonify({
-                "success": False,
-                "error": f"Rate limit exceeded. Retry in {retry_after}s.",
-            }), 429
-        return None
 
     # --- UI Routes ---
     @app.route("/flow")
@@ -180,7 +262,7 @@ def create_app(
         severity = request.args.get("severity", "ALL")
         status = request.args.get("status", "ALL")
         category = request.args.get("category", "ALL")
-        query = request.args.get("q", "").strip()
+        query = request.args.get("q", "").strip()[:100]
 
         alerts, total = list_alerts(
             severity=None if severity == "ALL" else severity,
@@ -224,18 +306,23 @@ def create_app(
     # --- API Routes ---
     @app.route("/health")
     def health():
-        eng = _get_engine()
-        return jsonify({
-            "status": "ok",
-            "model_version": eng.version,
-            "threshold": eng.threshold,
-        })
+        try:
+            eng = _get_engine()
+            return jsonify({
+                "status": "ok",
+                "model_version": eng.version,
+                "threshold": eng.threshold,
+            })
+        except Exception:
+            logger.exception("Health check failed")
+            return jsonify({"status": "degraded"}), 503
 
     @app.route("/api/v1/predict", methods=["POST"])
     @app.route("/predict", methods=["POST"])
     def api_predict():
-        if (g := _csrf_guard()) is not None:
-            return g
+        guard = _csrf_guard()
+        if guard is not None:
+            return guard
         limited = _enforce_rate_limit()
         if limited is not None:
             return limited
@@ -249,7 +336,6 @@ def create_app(
             result = eng.predict_one(payload)
             alert_id = save_alert(result, source="console", db_path=target_db)
 
-            # Include backward-compatible fields (`prediction`, `confidence`, `issues`, `warning`)
             warning = (
                 f"High-risk {result['attack_category']} threat detected ({result['risk_score']}% risk)."
                 if result["prediction"] == 1
@@ -258,21 +344,23 @@ def create_app(
             return jsonify({
                 "success": True,
                 "alert_id": alert_id,
-                # Legacy keys (array form) preserved for compatibility + clean v1 fields
                 "prediction": [result["prediction"]],
                 "confidence": [result["confidence"]],
                 "issues": result["ioc_findings"],
                 "warning": warning,
                 "result": result,
             })
-        except Exception as exc:
+        except ValueError:
+            return jsonify({"success": False, "error": "Invalid flow payload."}), 400
+        except Exception:
             logger.exception("Prediction failed")
-            return jsonify({"success": False, "error": str(exc)}), 400
+            return jsonify({"success": False, "error": "Prediction failed due to an internal error."}), 500
 
     @app.route("/api/v1/predict/batch", methods=["POST"])
     def api_predict_batch():
-        if (g := _csrf_guard()) is not None:
-            return g
+        guard = _csrf_guard()
+        if guard is not None:
+            return guard
         limited = _enforce_rate_limit()
         if limited is not None:
             return limited
@@ -281,16 +369,14 @@ def create_app(
             return jsonify({"success": False, "error": "Missing 'file' multipart upload."}), 400
 
         try:
-            df = _parse_uploaded_flows(request.files["file"])
+            df = _parse_uploaded_flows(request.files["file"], max_rows=5000)
             eng = _get_engine()
             batch_res = eng.predict_batch(df, max_rows=5000)
 
-            # Persist high-priority flows (all threats up to 100, or top 25 flows)
             threats_first = [f for f in batch_res["flows"] if f["prediction"] == 1]
             to_persist = threats_first[:100] if threats_first else batch_res["flows"][:25]
             persisted = save_batch_alerts(to_persist, max_persist=100, db_path=target_db)
 
-            # Strip heavy full input dicts from JSON response (keep preview metadata)
             preview_flows = [
                 {k: v for k, v in flow.items() if k != "input"}
                 for flow in batch_res["flows"][:150]
@@ -309,26 +395,44 @@ def create_app(
                 },
                 "flows": preview_flows,
             })
-        except Exception as exc:
-            logger.exception("Batch prediction failed")
+        except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception:
+            logger.exception("Batch prediction failed")
+            return jsonify({"success": False, "error": "Batch prediction failed due to an internal error."}), 500
 
     @app.route("/api/v1/alerts", methods=["GET"])
     def api_list_alerts():
+        limited = _enforce_rate_limit(bucket_suffix="alerts")
+        if limited is not None:
+            return limited
         severity = request.args.get("severity")
         status = request.args.get("status")
         category = request.args.get("category")
-        query = request.args.get("q")
-        limit = min(max(int(request.args.get("limit", 50)), 1), 200)
-        offset = max(int(request.args.get("offset", 0)), 0)
-        rows, total = list_alerts(severity, status, category, query, limit, offset, target_db)
+        query = (request.args.get("q") or "").strip()[:100]
+        if severity and severity.upper() not in _VALID_SEVERITIES and severity.upper() != "ALL":
+            return jsonify({"success": False, "error": "Invalid severity filter."}), 400
+        if status and status.lower() not in VALID_STATUSES and status.upper() != "ALL":
+            return jsonify({"success": False, "error": "Invalid status filter."}), 400
+        try:
+            limit = _parse_int_arg(request.args.get("limit"), 50, 1, 200, "limit")
+            offset = _parse_int_arg(request.args.get("offset"), 0, 0, 1000000, "offset")
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        rows, total = list_alerts(severity, status, category, query or None, limit, offset, target_db)
         return jsonify({"success": True, "total": total, "alerts": rows})
 
     @app.route("/api/v1/alerts/<int:alert_id>", methods=["PATCH"])
     def api_update_alert(alert_id: int):
-        if (g := _csrf_guard()) is not None:
-            return g
+        guard = _csrf_guard()
+        if guard is not None:
+            return guard
+        limited = _enforce_rate_limit(bucket_suffix="alerts_mut")
+        if limited is not None:
+            return limited
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify({"success": False, "error": "Request body must be a JSON object."}), 400
         new_status = str(body.get("status", "")).strip().lower()
         try:
             updated = update_alert_status(alert_id, new_status, target_db)
@@ -340,8 +444,12 @@ def create_app(
 
     @app.route("/api/v1/alerts/<int:alert_id>", methods=["DELETE"])
     def api_delete_alert(alert_id: int):
-        if (g := _csrf_guard()) is not None:
-            return g
+        guard = _csrf_guard()
+        if guard is not None:
+            return guard
+        limited = _enforce_rate_limit(bucket_suffix="alerts_mut")
+        if limited is not None:
+            return limited
         deleted = delete_alert(alert_id, target_db)
         if not deleted:
             return jsonify({"success": False, "error": "Alert not found."}), 404
@@ -349,6 +457,9 @@ def create_app(
 
     @app.route("/api/v1/metrics", methods=["GET"])
     def api_metrics():
+        limited = _enforce_rate_limit(bucket_suffix="metrics")
+        if limited is not None:
+            return limited
         eng = _get_engine()
         return jsonify({
             "success": True,
@@ -361,7 +472,10 @@ def create_app(
 
 def main(argv: list[str] | None = None) -> None:
     import argparse
-    ap = argparse.ArgumentParser(prog="python -m src.deploy", description="Start AI threat detect (first run also fetches data and trains the models).")
+    ap = argparse.ArgumentParser(
+        prog="python -m src.deploy",
+        description="Start AI threat detect (first run also fetches data and trains the models).",
+    )
     ap.add_argument("--setup-only", action="store_true", help="fetch data and train models, then exit without starting the server")
     ap.add_argument("--retrain", action="store_true", help="rebuild both models from the data on disk")
     ap.add_argument("--refresh-data", action="store_true", help="re-download all datasets, then retrain")
@@ -372,10 +486,10 @@ def main(argv: list[str] | None = None) -> None:
         ensure_ready(retrain=args.retrain, refresh_data=args.refresh_data)
     if args.setup_only:
         return
-    if not settings.dashboard_password and not settings.dev_allow_no_auth:
+    if settings.debug and settings.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit(
-            "Refusing to start without authentication: set DASHBOARD_PASSWORD in your environment/.env, "
-            "or explicitly set DEV_ALLOW_NO_AUTH=true for local development only."
+            f"Refusing to run Flask debug server on non-loopback host {settings.host!r}. "
+            "Set FLASK_DEBUG=false or bind to 127.0.0.1."
         )
     application = create_app()
     get_engine()   # warm up once so the first request is instant
@@ -384,8 +498,19 @@ def main(argv: list[str] | None = None) -> None:
     else:
         from waitress import serve
 
+        serve_kwargs: dict[str, Any] = {
+            "host": settings.host,
+            "port": settings.port,
+            "threads": 6,
+            "clear_untrusted_proxy_headers": True,
+        }
+        if settings.trusted_proxies:
+            first_proxy = settings.trusted_proxies.split(",")[0].strip()
+            if first_proxy:
+                serve_kwargs["trusted_proxy"] = first_proxy
+                serve_kwargs["trusted_proxy_headers"] = "x-forwarded-for x-forwarded-proto x-forwarded-host"
         logger.info("AI threat detect running on http://%s:%s", settings.host, settings.port)
-        serve(application, host=settings.host, port=settings.port, threads=6)
+        serve(application, **serve_kwargs)
 
 
 if __name__ == "__main__":

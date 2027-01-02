@@ -98,7 +98,39 @@ def iter_ecml(path: Path) -> Iterator[tuple[HttpEvent, str]]:
             yield ev, _ECML_CLASS.get(cls, cls)
 
 
-def load_labelled(data_dir: Path | None = None, limit_per_source: int | None = None) -> list[Labelled]:
+def iter_httpparams(path: Path) -> Iterator[Labelled]:
+    """Load Morzeux/HttpParamsDataset payload_full.csv (norm + sqli/xss/cmdi/path-traversal)."""
+    import csv
+    from urllib.parse import quote_plus
+    _fam_map = {"norm": "normal", "sqli": "sqli", "xss": "xss", "cmdi": "cmdi", "path-traversal": "path"}
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            val = (row.get("payload") or "").strip()
+            lbl = (row.get("label") or "").strip().lower()
+            atype = (row.get("attack_type") or "norm").strip().lower()
+            if not val or lbl not in ("norm", "anom"):
+                continue
+            fam = _fam_map.get(atype, "normal" if lbl == "norm" else atype)
+            ev = HttpEvent(method="GET", path="/param", query=f"p={quote_plus(val[:600])}", source="httpparams")
+            yield Labelled(ev, 0 if lbl == "norm" else 1, fam, "httpparams")
+
+
+def iter_fwaf(path: Path, label: int, limit: int = 25000) -> Iterator[Labelled]:
+    """Load FWAF goodqueries.txt / badqueries.txt URL lines (capped for balanced training)."""
+    for i, raw_ln in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+        if limit and i >= limit:
+            break
+        ln = raw_ln.strip()
+        if not ln or len(ln) > 1000:
+            continue
+        p, q, host = split_url(ln if ln.startswith("/") else "/" + ln)
+        ev = HttpEvent(method="GET", path=p, query=q, host=host, source="fwaf")
+        yield Labelled(ev, label, "normal" if label == 0 else "anomalous", "fwaf")
+
+
+def load_labelled(data_dir: Path | None = None, limit_per_source: int | None = None,
+                  include_extra: bool = False) -> list[Labelled]:
     d = (data_dir or settings.data_dir) / "web"
     out: list[Labelled] = []
     csic = d / "csic2010"
@@ -121,6 +153,27 @@ def load_labelled(data_dir: Path | None = None, limit_per_source: int | None = N
                 if limit_per_source and i >= limit_per_source:
                     break
                 out.append(Labelled(ev, 0 if fam == "normal" else 1, fam, "ecml"))
+    if include_extra:
+        hp = d / "httpparams" / "payload_full.csv"
+        if hp.exists():
+            for i, item in enumerate(iter_httpparams(hp)):
+                if limit_per_source and i >= limit_per_source:
+                    break
+                out.append(item)
+        fwaf = d / "fwaf"
+        if fwaf.exists():
+            for fname, lbl in (("goodqueries.txt", 0), ("badqueries.txt", 1)):
+                p = fwaf / fname
+                if not p.exists():
+                    continue
+                lim = limit_per_source or 25000
+                out.extend(iter_fwaf(p, lbl, limit=lim))
+    # Analyst-collected samples live separately so they are never truncated by FWAF caps
+    # or overwritten when third-party corpora are re-fetched.
+    custom_path = d / "analyst_custom" / "analyst_data.jsonl"
+    if custom_path.exists():
+        from src.web.custom_data import load_labelled_custom
+        out.extend(load_labelled_custom(data_dir=data_dir))
     return out
 
 

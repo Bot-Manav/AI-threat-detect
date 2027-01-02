@@ -1,20 +1,36 @@
 (() => {
     "use strict";
 
-    function escapeHtml(value) {
-        return String(value ?? "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;");
+    function el(tag, props = {}, ...kids) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(props)) {
+            if (k === "class") node.className = v;
+            else if (k === "text") node.textContent = v;
+            else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+            else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+        }
+        for (const kid of kids.flat()) {
+            if (kid !== null && kid !== undefined) {
+                node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+            }
+        }
+        return node;
+    }
+
+    function csrfHeaders(extra = {}) {
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        const headers = { "X-Requested-With": "soc-dashboard", ...extra };
+        if (meta && meta.content) {
+            headers["X-CSRF-Token"] = meta.content;
+        }
+        return headers;
     }
 
     function readJsonScript(id) {
-        const el = document.getElementById(id);
-        if (!el) return null;
+        const node = document.getElementById(id);
+        if (!node) return null;
         try {
-            return JSON.parse(el.textContent || "null");
+            return JSON.parse(node.textContent || "null");
         } catch {
             return null;
         }
@@ -51,7 +67,11 @@
         document.querySelectorAll("[data-domain-tab]").forEach((btn) => {
             btn.addEventListener("click", () => {
                 const target = btn.getAttribute("data-domain-tab");
-                document.querySelectorAll("[data-domain-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+                document.querySelectorAll("[data-domain-tab]").forEach((b) => {
+                    const active = b === btn;
+                    b.classList.toggle("active", active);
+                    b.setAttribute("aria-selected", active ? "true" : "false");
+                });
                 document.querySelectorAll("[data-domain-panel]").forEach((panel) => {
                     panel.classList.toggle("active", panel.getAttribute("data-domain-panel") === target);
                 });
@@ -61,13 +81,10 @@
         function applyPayloadToForm(payload) {
             Object.entries(payload).forEach(([key, val]) => {
                 const field = predictForm.elements.namedItem(key);
-                if (field) {
-                    field.value = String(val);
-                }
+                if (field) field.value = String(val);
             });
         }
 
-        // Scenario presets
         document.querySelectorAll("[data-preset]").forEach((btn) => {
             btn.addEventListener("click", () => {
                 const key = btn.getAttribute("data-preset");
@@ -98,85 +115,103 @@
                 reportLink.classList.remove("hidden");
             }
 
+            const isThreat = res.prediction === 1;
             const maxAbsShap = Math.max(
                 0.01,
                 ...(res.top_factors || []).map((f) => Math.abs(Number(f.shap) || 0))
             );
 
-            const shapRows = (res.top_factors || [])
-                .map((f) => {
-                    const widthPct = Math.min(100, (Math.abs(f.shap) / maxAbsShap) * 100).toFixed(1);
-                    const sign = f.shap >= 0 ? "+" : "";
-                    const cls = f.shap >= 0 ? "threat" : "normal";
-                    return `
-                        <div class="shap-row" title="${escapeHtml(f.hint)}">
-                            <span class="shap-label">${escapeHtml(f.display)}</span>
-                            <div class="shap-bar-track">
-                                <div class="shap-bar-fill ${cls}" style="width: ${widthPct}%"></div>
-                            </div>
-                            <span class="shap-num">${sign}${Number(f.shap).toFixed(3)}</span>
-                        </div>
-                    `;
-                })
-                .join("");
+            const riskNum = el("div", { class: "risk-score-big", text: `${Number(res.risk_score || 0).toFixed(1)}%` });
+            riskNum.style.color = isThreat ? "var(--crimson)" : "var(--emerald)";
 
-            const votesHtml = Object.entries(res.model_votes || {})
-                .map(
-                    ([name, pct]) => `
-                    <div class="vote-chip">
-                        <div class="vote-name">${escapeHtml(name.replace("_", " "))}</div>
-                        <div class="vote-val">${Number(pct).toFixed(1)}%</div>
-                    </div>`
+            const banner = el(
+                "div",
+                { class: `verdict-banner ${isThreat ? "threat" : "safe"}` },
+                el(
+                    "div",
+                    {},
+                    el(
+                        "div",
+                        { style: "display:flex;align-items:center;gap:8px;margin-bottom:4px;" },
+                        el("span", { class: `badge ${severityBadgeClass(res.severity)}`, text: res.severity }),
+                        el("span", { class: "badge badge-info", text: res.attack_category })
+                    ),
+                    el("div", {
+                        style: "font-size:15px;font-weight:600;",
+                        text: isThreat ? "Threat Activity Detected" : "Normal Baseline Traffic",
+                    })
+                ),
+                el(
+                    "div",
+                    { style: "text-align:right;" },
+                    el("div", { class: "kpi-label", text: "Risk Score" }),
+                    riskNum,
+                    el("div", { class: "mono", style: "font-size:11px;color:var(--text-muted);", text: `${Number(res.latency_ms || 0)} ms` })
                 )
-                .join("");
+            );
 
-            const iocsHtml = (res.ioc_findings || []).map((i) => `<li>${escapeHtml(i)}</li>`).join("");
-            const playbookHtml = (res.mitigation || []).map((m) => `<li>${escapeHtml(m)}</li>`).join("");
+            const votesGrid = el("div", { class: "votes-grid" });
+            Object.entries(res.model_votes || {}).forEach(([name, pct]) => {
+                votesGrid.append(
+                    el(
+                        "div",
+                        { class: "vote-chip" },
+                        el("div", { class: "vote-name", text: name.replace(/_/g, " ") }),
+                        el("div", { class: "vote-val", text: `${Number(pct || 0).toFixed(1)}%` })
+                    )
+                );
+            });
 
-            verdictResult.innerHTML = `
-                <div class="verdict-banner ${res.prediction === 1 ? "threat" : "safe"}">
-                    <div>
-                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
-                            <span class="badge ${severityBadgeClass(res.severity)}">${escapeHtml(res.severity)}</span>
-                            <span class="badge badge-info">${escapeHtml(res.attack_category)}</span>
-                        </div>
-                        <div style="font-size:15px;font-weight:600;">
-                            ${res.prediction === 1 ? "Threat Activity Detected" : "Normal Baseline Traffic"}
-                        </div>
-                    </div>
-                    <div style="text-align:right;">
-                        <div class="kpi-label">Risk Score</div>
-                        <div class="risk-score-big" style="color:${res.prediction === 1 ? "var(--crimson)" : "var(--emerald)"}">
-                            ${Number(res.risk_score).toFixed(1)}%
-                        </div>
-                        <div class="mono" style="font-size:11px;color:var(--text-muted);">${escapeHtml(res.latency_ms)} ms</div>
-                    </div>
-                </div>
-                <p class="verdict-summary">${escapeHtml(res.summary)}</p>
-                <div class="section-subhead">Ensemble Consensus</div>
-                <div class="votes-grid">${votesHtml}</div>
-                <div class="section-subhead">Top TreeSHAP Drivers (Log-Odds)</div>
-                <div class="shap-list">${shapRows}</div>
-                <div class="section-subhead">Security IOC Checks</div>
-                <ul class="bullet-list">${iocsHtml}</ul>
-                <div class="section-subhead">Mitigation Playbook</div>
-                <ul class="bullet-list">${playbookHtml}</ul>
-            `;
+            const shapList = el("div", { class: "shap-list" });
+            (res.top_factors || []).forEach((f) => {
+                const sv = Number(f.shap) || 0;
+                const widthPct = Math.min(100, (Math.abs(sv) / maxAbsShap) * 100).toFixed(1);
+                const fill = el("div", { class: `shap-bar-fill ${sv >= 0 ? "threat" : "normal"}` });
+                fill.style.width = `${widthPct}%`;
+                shapList.append(
+                    el(
+                        "div",
+                        { class: "shap-row", title: f.hint || "" },
+                        el("span", { class: "shap-label", text: f.display }),
+                        el("div", { class: "shap-bar-track" }, fill),
+                        el("span", { class: "shap-num", text: `${sv >= 0 ? "+" : ""}${sv.toFixed(3)}` })
+                    )
+                );
+            });
+
+            const iocList = el("ul", { class: "bullet-list" });
+            (res.ioc_findings || []).forEach((i) => iocList.append(el("li", { text: i })));
+
+            const playbookList = el("ul", { class: "bullet-list" });
+            (res.mitigation || []).forEach((m) => playbookList.append(el("li", { text: m })));
+
+            verdictResult.replaceChildren(
+                banner,
+                el("p", { class: "verdict-summary", text: res.summary || "" }),
+                el("div", { class: "section-subhead", text: "Ensemble Consensus" }),
+                votesGrid,
+                el("div", { class: "section-subhead", text: "Top XGBoost TreeSHAP Drivers (Log-Odds)" }),
+                shapList,
+                el("div", { class: "section-subhead", text: "Security IOC Checks" }),
+                iocList,
+                el("div", { class: "section-subhead", text: "Mitigation Playbook" }),
+                playbookList
+            );
         }
 
         async function refreshKpis() {
             try {
-                const resp = await fetch("/api/v1/metrics");
+                const resp = await fetch("/api/v1/metrics", { headers: csrfHeaders() });
                 if (!resp.ok) return;
-                const json = await resp.json();
-                if (!json.success) return;
+                const json = await resp.json().catch(() => null);
+                if (!json || !json.success) return;
                 const a = json.analytics;
                 const elTotal = document.getElementById("kpiTotalEvents");
                 const elOpen = document.getElementById("kpiOpenThreats");
                 const elRisk = document.getElementById("kpiAvgRisk");
                 const elLat = document.getElementById("kpiLatency");
-                if (elTotal) elTotal.textContent = a.total_events;
-                if (elOpen) elOpen.textContent = a.open_threats;
+                if (elTotal) elTotal.textContent = String(a.total_events);
+                if (elOpen) elOpen.textContent = String(a.open_threats);
                 if (elRisk) elRisk.textContent = `${a.avg_risk_score}%`;
                 if (elLat) elLat.textContent = `${a.avg_latency_ms} ms`;
             } catch {
@@ -206,10 +241,10 @@
             try {
                 const response = await fetch("/api/v1/predict", {
                     method: "POST",
-                    headers: { "Content-Type": "application/json", "X-Requested-With": "soc-dashboard" },
+                    headers: csrfHeaders({ "Content-Type": "application/json" }),
                     body: JSON.stringify(payload),
                 });
-                const data = await response.json();
+                const data = await response.json().catch(() => ({ success: false, error: `HTTP ${response.status}` }));
                 if (!response.ok || data.error || data.success === false) {
                     throw new Error(data.error || "Prediction request failed.");
                 }
@@ -271,73 +306,89 @@
                 try {
                     const resp = await fetch("/api/v1/predict/batch", {
                         method: "POST",
-                        headers: { "X-Requested-With": "soc-dashboard" },
+                        headers: csrfHeaders(),
                         body: fd,
                     });
-                    const data = await resp.json();
+                    const data = await resp.json().catch(() => ({ success: false, error: `HTTP ${resp.status}` }));
                     if (!resp.ok || data.success === false) {
                         throw new Error(data.error || "Batch triage failed.");
                     }
 
-                    const s = data.summary;
-                    const rowsHtml = (data.flows || [])
-                        .map(
-                            (f) => `
-                        <tr>
-                            <td class="mono">#${escapeHtml(f.row_index)}</td>
-                            <td><span class="badge ${severityBadgeClass(f.severity)}">${escapeHtml(f.severity)}</span></td>
-                            <td class="mono">${escapeHtml(f.attack_category)}</td>
-                            <td class="mono"><strong>${Number(f.risk_score).toFixed(1)}%</strong></td>
-                            <td class="mono">${escapeHtml(f.protocol_type)}/${escapeHtml(f.service)} [${escapeHtml(f.flag)}]</td>
-                            <td class="mono">${Number(f.src_bytes).toFixed(0)}B / ${Number(f.dst_bytes).toFixed(0)}B</td>
-                            <td>${escapeHtml(f.ioc_summary)}</td>
-                        </tr>`
+                    const s = data.summary || {};
+                    const sevCounts = s.severity_counts || {};
+                    const kpiStrip = el(
+                        "div",
+                        { class: "kpi-strip", style: "margin-bottom:14px;" },
+                        el(
+                            "div", { class: "kpi-card" },
+                            el("div", { class: "kpi-label", text: "Flows Scored" }),
+                            el("div", { class: "kpi-value", text: String(Number(s.total_flows || 0)) }),
+                            el("div", { class: "kpi-meta", text: `${Number(s.latency_ms || 0)} ms total` })
+                        ),
+                        el(
+                            "div", { class: "kpi-card" },
+                            el("div", { class: "kpi-label", text: "Threats Flagged" }),
+                            el("div", { class: "kpi-value danger", text: String(Number(s.threats_detected || 0)) }),
+                            el("div", { class: "kpi-meta", text: `${Number(data.persisted_alerts || 0)} saved to queue` })
+                        ),
+                        el(
+                            "div", { class: "kpi-card" },
+                            el("div", { class: "kpi-label", text: "Critical" }),
+                            el("div", { class: "kpi-value danger", text: String(Number(sevCounts.CRITICAL || 0)) })
+                        ),
+                        el(
+                            "div", { class: "kpi-card" },
+                            el("div", { class: "kpi-label", text: "High" }),
+                            el("div", { class: "kpi-value", style: "color:var(--orange)", text: String(Number(sevCounts.HIGH || 0)) })
+                        ),
+                        el(
+                            "div", { class: "kpi-card" },
+                            el("div", { class: "kpi-label", text: "Normal" }),
+                            el("div", { class: "kpi-value ok", text: String(Number(s.normal_flows || 0)) })
                         )
-                        .join("");
+                    );
+
+                    const tbody = el("tbody");
+                    (data.flows || []).forEach((f) => {
+                        tbody.append(
+                            el(
+                                "tr", {},
+                                el("td", { class: "mono", text: `#${f.row_index}` }),
+                                el("td", {}, el("span", { class: `badge ${severityBadgeClass(f.severity)}`, text: f.severity })),
+                                el("td", { class: "mono", text: f.attack_category }),
+                                el("td", { class: "mono" }, el("strong", { text: `${Number(f.risk_score || 0).toFixed(1)}%` })),
+                                el("td", { class: "mono", text: `${f.protocol_type}/${f.service} [${f.flag}]` }),
+                                el("td", { class: "mono", text: `${Number(f.src_bytes || 0).toFixed(0)}B / ${Number(f.dst_bytes || 0).toFixed(0)}B` }),
+                                el("td", { text: f.ioc_summary || "" })
+                            )
+                        );
+                    });
+
+                    const tableWrap = el(
+                        "div",
+                        { class: "table-wrap" },
+                        el(
+                            "table",
+                            { class: "soc-table" },
+                            el(
+                                "thead", {},
+                                el(
+                                    "tr", {},
+                                    el("th", { text: "Row" }),
+                                    el("th", { text: "Severity" }),
+                                    el("th", { text: "Category" }),
+                                    el("th", { text: "Risk" }),
+                                    el("th", { text: "Signature" }),
+                                    el("th", { text: "Bytes (Src/Dst)" }),
+                                    el("th", { text: "Primary Finding" })
+                                )
+                            ),
+                            tbody
+                        )
+                    );
 
                     outBox.classList.remove("hidden");
-                    outBox.innerHTML = `
-                        <div class="kpi-strip" style="margin-bottom:14px;">
-                            <div class="kpi-card">
-                                <div class="kpi-label">Flows Scored</div>
-                                <div class="kpi-value">${s.total_flows}</div>
-                                <div class="kpi-meta">${s.latency_ms} ms total</div>
-                            </div>
-                            <div class="kpi-card">
-                                <div class="kpi-label">Threats Flagged</div>
-                                <div class="kpi-value danger">${s.threats_detected}</div>
-                                <div class="kpi-meta">${data.persisted_alerts} saved to queue</div>
-                            </div>
-                            <div class="kpi-card">
-                                <div class="kpi-label">Critical</div>
-                                <div class="kpi-value danger">${s.severity_counts.CRITICAL || 0}</div>
-                            </div>
-                            <div class="kpi-card">
-                                <div class="kpi-label">High</div>
-                                <div class="kpi-value" style="color:var(--orange)">${s.severity_counts.HIGH || 0}</div>
-                            </div>
-                            <div class="kpi-card">
-                                <div class="kpi-label">Normal</div>
-                                <div class="kpi-value ok">${s.normal_flows}</div>
-                            </div>
-                        </div>
-                        <div class="table-wrap">
-                            <table class="soc-table">
-                                <thead>
-                                    <tr>
-                                        <th>Row</th>
-                                        <th>Severity</th>
-                                        <th>Category</th>
-                                        <th>Risk</th>
-                                        <th>Signature</th>
-                                        <th>Bytes (Src/Dst)</th>
-                                        <th>Primary Finding</th>
-                                    </tr>
-                                </thead>
-                                <tbody>${rowsHtml}</tbody>
-                            </table>
-                        </div>
-                    `;
+                    outBox.replaceChildren(kpiStrip, tableWrap);
                     refreshKpis();
                 } catch (err) {
                     errBox.textContent = err.message || "Batch upload failed.";
@@ -352,6 +403,8 @@
 
     // --- 2. Triage Queue Inline Actions (/history) ---
     document.querySelectorAll(".alert-status-select").forEach((sel) => {
+        let prev = sel.value;
+        sel.addEventListener("focus", () => { prev = sel.value; });
         sel.addEventListener("change", async () => {
             const id = sel.getAttribute("data-alert-id");
             const status = sel.value;
@@ -359,11 +412,13 @@
             try {
                 const resp = await fetch(`/api/v1/alerts/${encodeURIComponent(id)}`, {
                     method: "PATCH",
-                    headers: { "Content-Type": "application/json", "X-Requested-With": "soc-dashboard" },
+                    headers: csrfHeaders({ "Content-Type": "application/json" }),
                     body: JSON.stringify({ status }),
                 });
                 if (!resp.ok) throw new Error("Failed to update status");
+                prev = status;
             } catch {
+                sel.value = prev;
                 alert("Could not update alert status.");
             } finally {
                 sel.disabled = false;
@@ -378,12 +433,16 @@
             try {
                 const resp = await fetch(`/api/v1/alerts/${encodeURIComponent(id)}`, {
                     method: "DELETE",
-                    headers: { "X-Requested-With": "soc-dashboard" },
+                    headers: csrfHeaders(),
                 });
                 if (resp.ok) {
-                    const row = document.querySelector(`[data-alert-row="${id}"]`);
+                    const row = btn.closest("tr");
                     if (row) row.remove();
+                } else {
+                    alert("Could not delete alert.");
                 }
+            } catch {
+                alert("Could not delete alert.");
             } finally {
                 btn.disabled = false;
             }
@@ -422,11 +481,7 @@
                             },
                         ],
                     },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        scales: { y: { min: 0, max: 100 } },
-                    },
+                    options: { responsive: true, maintainAspectRatio: false, scales: { y: { min: 0, max: 100 } } },
                 });
             }
 
@@ -447,11 +502,7 @@
                             },
                         ],
                     },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: { legend: { position: "right" } },
-                    },
+                    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: "right" } } },
                 });
             }
 
@@ -463,23 +514,11 @@
                     data: {
                         labels: keys.map((k) => k.toUpperCase()),
                         datasets: [
-                            {
-                                label: "Hold-Out F1",
-                                data: keys.map((k) => meta.test_benchmarks[k].f1),
-                                backgroundColor: "#38bdf8",
-                            },
-                            {
-                                label: "Hold-Out ROC-AUC",
-                                data: keys.map((k) => meta.test_benchmarks[k].roc_auc),
-                                backgroundColor: "#10b981",
-                            },
+                            { label: "Hold-Out F1", data: keys.map((k) => meta.test_benchmarks[k].f1), backgroundColor: "#38bdf8" },
+                            { label: "Hold-Out ROC-AUC", data: keys.map((k) => meta.test_benchmarks[k].roc_auc), backgroundColor: "#10b981" },
                         ],
                     },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        scales: { y: { min: 0.5, max: 1.0 } },
-                    },
+                    options: { responsive: true, maintainAspectRatio: false, scales: { y: { min: 0.5, max: 1.0 } } },
                 });
             }
 
@@ -490,20 +529,9 @@
                     type: "bar",
                     data: {
                         labels: top.map((f) => f.feature),
-                        datasets: [
-                            {
-                                label: "Relative Gain Importance",
-                                data: top.map((f) => f.importance),
-                                backgroundColor: "#38bdf8",
-                            },
-                        ],
+                        datasets: [{ label: "Relative Gain Importance", data: top.map((f) => f.importance), backgroundColor: "#38bdf8" }],
                     },
-                    options: {
-                        indexAxis: "y",
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: { legend: { display: false } },
-                    },
+                    options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } },
                 });
             }
         }
@@ -523,12 +551,7 @@
                         },
                     ],
                 },
-                options: {
-                    indexAxis: "y",
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    plugins: { legend: { display: false } },
-                },
+                options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } },
             });
         }
     }

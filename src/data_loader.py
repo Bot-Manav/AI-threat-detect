@@ -39,7 +39,10 @@ def _download_file(urls: list[str], dest: Path, timeout: int = 25) -> bool:
                 data = resp.read()
             if len(data) < 10_000:
                 continue
-            dest.write_bytes(data)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
             logger.info("Downloaded %s (%.2f MB)", dest.name, len(data) / (1024 * 1024))
             return True
         except Exception as exc:
@@ -54,7 +57,7 @@ def load_nsl_kdd_file(filepath: Path) -> pd.DataFrame:
         raw_data, _ = arff.loadarff(filepath)
         df = pd.DataFrame(raw_data)
         for col in df.select_dtypes(include=["object"]).columns:
-            df[col] = df[col].apply(lambda x: x.decode("utf-8") if isinstance(x, bytes) else x)
+            df[col] = df[col].apply(lambda x: x.decode("utf-8", errors="replace") if isinstance(x, bytes) else x)
     elif suffix == ".txt":
         df = pd.read_csv(filepath, header=None)
         if df.shape[1] == 43:
@@ -277,19 +280,29 @@ def ensure_datasets(data_dir: Path | None = None) -> tuple[pd.DataFrame, pd.Data
         test_df = load_nsl_kdd_file(test_txt) if got_test else None
         return train_df, test_df, "nsl-kdd-downloaded"
 
-    # 3. Offline fallback: synthetic NSL-KDD
-    logger.warning("Could not download NSL-KDD; generating synthetic benchmark dataset.")
+    # 3. Offline fallback: synthetic NSL-KDD (written with distinct filename so real download can retry)
+    synth_marker = target_dir / ".synthetic_nsl_kdd"
+    if settings.offline_mode:
+        raise FileNotFoundError(
+            f"NSL-KDD files missing in {target_dir} while OFFLINE_MODE=true. "
+            "Pre-stage KDDTrain+.txt and KDDTest+.txt before starting."
+        )
+    logger.warning(
+        "Could not download NSL-KDD; generating synthetic benchmark dataset. "
+        "DO NOT use synthetic metrics as production performance."
+    )
     synth_train = generate_synthetic_nsl_kdd(n_samples=25000, seed=42)
     synth_test = generate_synthetic_nsl_kdd(n_samples=6000, seed=99)
-    synth_train.to_csv(target_dir / "KDDTrain+.csv", index=False)
-    synth_test.to_csv(target_dir / "KDDTest+.csv", index=False)
+    synth_train.to_csv(target_dir / "KDDTrain+.synth.csv", index=False)
+    synth_test.to_csv(target_dir / "KDDTest+.synth.csv", index=False)
+    synth_marker.write_text("synthetic\n", encoding="utf-8")
     return synth_train, synth_test, "synthetic-nsl-kdd"
 
 
 def add_target_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Derive standardized binary 'target' (0=Normal, 1=Threat) and 'attack_category'."""
     out = df.copy()
-    raw = out["class"].astype(str).str.strip().str.lower()
+    raw = out["class"].astype(str).str.strip().str.lower().str.rstrip(".")
     is_normal = raw.isin({"normal", "0", "safe", "benign"})
     out["target"] = (~is_normal).astype(int)
     out["attack_category"] = out["class"].apply(map_attack_category)

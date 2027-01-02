@@ -252,3 +252,21 @@ textarea { height: auto; padding: 8px 10px; width: 100%; }
 #reqTable td, #reqTable th { padding-left: 10px; padding-right: 10px; }
 .row-actions .mini { flex: none; }
 [hidden] { display: none !important; }
+
+/* Accessibility skip-link and responsive 4-column KPI strip */
+.skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 2000;
+    background: var(--accent, #2563eb);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+}
+.skip-link:focus { left: 8px; }
+.kpi-strip.kpi-strip-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1100px) { .kpi-strip.kpi-strip-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .kpi-strip.kpi-strip-4 { grid-template-columns: 1fr; } }

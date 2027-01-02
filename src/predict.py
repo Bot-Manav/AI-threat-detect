@@ -7,27 +7,44 @@ import time
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 
 from src.config import settings
 from src.explain import compute_severity, explain_single_prediction, extract_ioc_findings
 from src.features import DEFAULT_CATEGORIES, NSL_KDD_FEATURES
-from src.model_integrity import safe_joblib_load
 from src.preprocess import normalize_input_df
+from src.security import verify_model_integrity
 
 
 class ThreatInferenceEngine:
     """Thread-safe singleton wrapper around the trained ensemble bundle."""
 
-    def __init__(self, bundle_path: Path | None = None, metadata_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        bundle_path: Path | None = None,
+        metadata_path: Path | None = None,
+        verify_integrity: bool = True,
+    ) -> None:
         self.bundle_path = bundle_path or settings.model_bundle_path
         self.metadata_path = metadata_path or settings.metadata_path
+        self._lock = threading.RLock()
+        self._meta_cache: dict[str, Any] | None = None
+        self._meta_mtime: float = -1.0
         if not self.bundle_path.exists():
             raise FileNotFoundError(
                 f"Trained model bundle not found at {self.bundle_path}. Run `python -m src.train` first."
             )
-        bundle = safe_joblib_load(self.bundle_path, metadata_path=self.metadata_path)
+        if verify_integrity:
+            ok, reason = verify_model_integrity(
+                self.bundle_path,
+                model_dir=self.bundle_path.parent,
+                allow_unverified=settings.allow_unverified_models,
+            )
+            if not ok:
+                raise RuntimeError(f"Refusing to load model bundle (integrity check failed): {reason}")
+        bundle = joblib.load(self.bundle_path)
         self.preprocessor = bundle["preprocessor"]
         self.feature_names: list[str] = bundle["feature_names"]
         self.models: dict[str, Any] = bundle["models"]
@@ -41,11 +58,22 @@ class ThreatInferenceEngine:
         for m in self.models.values():
             if hasattr(m, "n_jobs"):
                 m.n_jobs = 1
+        if self.category_clf is not None and hasattr(self.category_clf, "n_jobs"):
+            self.category_clf.n_jobs = 1
 
     def get_metadata(self) -> dict[str, Any]:
-        if self.metadata_path.exists():
-            return json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        return {"version": self.version, "optimal_threshold": self.threshold}
+        if not self.metadata_path.exists():
+            return {"version": self.version, "optimal_threshold": self.threshold}
+        try:
+            mtime = self.metadata_path.stat().st_mtime
+            if self._meta_cache is not None and mtime == self._meta_mtime:
+                return dict(self._meta_cache)
+            data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            self._meta_cache = data
+            self._meta_mtime = mtime
+            return dict(data)
+        except Exception:
+            return {"version": self.version, "optimal_threshold": self.threshold}
 
     def _predict_probabilities(self, X_tx: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         per_model: dict[str, np.ndarray] = {}
@@ -69,25 +97,26 @@ class ThreatInferenceEngine:
         raw_row = df_norm.iloc[0].to_dict()
         X_tx = self.preprocessor.transform(df_norm)
 
-        ens_prob_arr, per_model = self._predict_probabilities(X_tx)
-        prob = float(ens_prob_arr[0])
-        pred = int(prob >= self.threshold)
+        with self._lock:
+            ens_prob_arr, per_model = self._predict_probabilities(X_tx)
+            prob = float(ens_prob_arr[0])
+            pred = int(prob >= self.threshold)
 
-        raw_cat = self._predict_categories(X_tx)[0]
-        if pred == 1 and raw_cat == "Normal":
-            raw_cat = "Anomaly"
-        attack_category = raw_cat if pred == 1 else "Normal"
+            raw_cat = self._predict_categories(X_tx)[0]
+            if pred == 1 and raw_cat == "Normal":
+                raw_cat = "Anomaly"
+            attack_category = raw_cat if pred == 1 else "Normal"
 
-        explanation = explain_single_prediction(
-            xgb_model=self.models["xgboost"],
-            X_transformed=X_tx,
-            feature_names=self.feature_names,
-            raw_row=raw_row,
-            prediction=pred,
-            probability=prob,
-            attack_category=attack_category,
-            top_k=8,
-        )
+            explanation = explain_single_prediction(
+                xgb_model=self.models["xgboost"],
+                X_transformed=X_tx,
+                feature_names=self.feature_names,
+                raw_row=raw_row,
+                prediction=pred,
+                probability=prob,
+                attack_category=attack_category,
+                top_k=8,
+            )
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         model_votes = {
@@ -115,13 +144,25 @@ class ThreatInferenceEngine:
 
     def predict_batch(self, raw_df: pd.DataFrame, max_rows: int = 5000) -> dict[str, Any]:
         t0 = time.perf_counter()
+        if raw_df is None or len(raw_df) == 0:
+            return {
+                "total_flows": 0,
+                "truncated": False,
+                "threats_detected": 0,
+                "normal_flows": 0,
+                "severity_counts": {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0},
+                "category_counts": {},
+                "latency_ms": 0.0,
+                "flows": [],
+            }
         limited = raw_df.head(max_rows).copy()
         df_norm = normalize_input_df(limited)
         X_tx = self.preprocessor.transform(df_norm)
 
-        ens_probs, _ = self._predict_probabilities(X_tx)
-        preds = (ens_probs >= self.threshold).astype(int)
-        raw_cats = self._predict_categories(X_tx)
+        with self._lock:
+            ens_probs, _ = self._predict_probabilities(X_tx)
+            preds = (ens_probs >= self.threshold).astype(int)
+            raw_cats = self._predict_categories(X_tx)
 
         records: list[dict[str, Any]] = []
         severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}

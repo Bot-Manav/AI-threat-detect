@@ -1,7 +1,3 @@
-"""WARNING: Intentionally vulnerable local demo target (Morrow Market).
-Used solely for local passive SOC monitoring demos against 127.0.0.1.
-Do NOT deploy publicly or use real user data / credentials / payments.
-"""
 import os, sqlite3
 from datetime import datetime
 from functools import wraps

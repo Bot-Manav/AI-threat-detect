@@ -15,6 +15,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassif
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
     f1_score,
@@ -29,8 +30,8 @@ from xgboost import XGBClassifier
 from src.config import settings
 from src.data_loader import add_target_columns, ensure_datasets
 from src.features import CATEGORICAL_FEATURES, NSL_KDD_FEATURES
-from src.model_integrity import write_checksum
 from src.preprocess import build_preprocessor, get_transformed_feature_names
+from src.security import atomic_joblib_dump, atomic_write_text, update_model_checksum
 
 ENSEMBLE_WEIGHTS: dict[str, float] = {
     "xgboost": 0.35,
@@ -38,6 +39,20 @@ ENSEMBLE_WEIGHTS: dict[str, float] = {
     "random_forest": 0.15,
     "hist_gb": 0.15,
 }
+
+
+def _expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i + 1]
+        mask = (y_prob >= lo) & (y_prob <= hi if i == n_bins - 1 else y_prob < hi)
+        if np.any(mask):
+            ece += (np.sum(mask) / n) * abs(float(np.mean(y_prob[mask])) - float(np.mean(y_true[mask])))
+    return round(float(ece), 4)
 
 
 def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) -> dict[str, Any]:
@@ -51,6 +66,9 @@ def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) -
         "f1": round(float(f1_score(y_true, y_pred, zero_division=0)), 4),
         "roc_auc": round(float(roc_auc_score(y_true, y_prob)), 4),
         "pr_auc": round(float(average_precision_score(y_true, y_prob)), 4),
+        "brier": round(float(brier_score_loss(y_true, np.clip(y_prob, 0.0, 1.0))), 4),
+        "ece": _expected_calibration_error(y_true, np.clip(y_prob, 0.0, 1.0)),
+        "fpr": round(float(fp / max(fp + tn, 1)), 4),
         "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
         "threshold": round(float(threshold), 4),
     }
@@ -78,7 +96,8 @@ def _ensemble_proba(models: dict[str, Any], X_tx: np.ndarray) -> np.ndarray:
 def train_and_benchmark() -> dict[str, Any]:
     t0 = time.perf_counter()
     raw_train, raw_test, source = ensure_datasets(settings.data_dir)
-    train_df = add_target_columns(raw_train).drop_duplicates(subset=NSL_KDD_FEATURES).reset_index(drop=True)
+    # Deduplicate on features + binary target so conflicting labels are not silently merged blindly
+    train_df = add_target_columns(raw_train).drop_duplicates(subset=NSL_KDD_FEATURES + ["target"]).reset_index(drop=True)
     test_df = add_target_columns(raw_test) if raw_test is not None else None
 
     X_full = train_df[NSL_KDD_FEATURES]
@@ -105,7 +124,7 @@ def train_and_benchmark() -> dict[str, Any]:
             min_samples_leaf=2,
             class_weight="balanced_subsample",
             random_state=42,
-            n_jobs=-1,
+            n_jobs=settings.n_jobs,
         ),
         "hist_gb": HistGradientBoostingClassifier(
             max_iter=300,
@@ -128,7 +147,7 @@ def train_and_benchmark() -> dict[str, Any]:
             eval_metric="logloss",
             tree_method="hist",
             random_state=42,
-            n_jobs=-1,
+            n_jobs=settings.n_jobs,
         ),
         "lightgbm": LGBMClassifier(
             n_estimators=350,
@@ -140,7 +159,7 @@ def train_and_benchmark() -> dict[str, Any]:
             reg_lambda=2.0,
             class_weight="balanced",
             random_state=42,
-            n_jobs=-1,
+            n_jobs=settings.n_jobs,
             verbose=-1,
         ),
     }
@@ -168,10 +187,11 @@ def train_and_benchmark() -> dict[str, Any]:
         num_leaves=48,
         learning_rate=0.07,
         subsample=0.85,
+        subsample_freq=1,
         colsample_bytree=0.8,
         class_weight="balanced",
         random_state=42,
-        n_jobs=-1,
+        n_jobs=settings.n_jobs,
         verbose=-1,
     )
     category_clf.fit(X_tr_tx, y_cat_tr)
@@ -218,26 +238,28 @@ def train_and_benchmark() -> dict[str, Any]:
         "category_encoder": cat_encoder,
         "categorical_vocab": categorical_vocab,
     }
-    joblib.dump(bundle, settings.model_bundle_path, compress=3)
-    bundle_sha256 = write_checksum(settings.model_bundle_path)
+    # Atomic write + SHA-256 manifest update
+    atomic_joblib_dump(bundle, settings.model_bundle_path, compress=3)
+    bundle_sha256 = update_model_checksum(settings.model_bundle_path, settings.model_dir)
 
     metadata = {
         "version": "2.0.0",
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "dataset_source": source,
-        "bundle_sha256": bundle_sha256,
+        "artifact_sha256": bundle_sha256,
         "train_rows": int(len(X_tr)),
         "val_rows": int(len(X_val)),
         "test_rows": int(len(test_df)) if test_df is not None else 0,
         "transformed_feature_count": len(feature_names),
         "optimal_threshold": optimal_threshold,
+        "calibration_note": "Raw class-weighted probabilities; evaluate Brier/ECE before interpreting as real-world probabilities.",
         "category_macro_f1": cat_val_f1,
         "validation_benchmarks": val_benchmarks,
         "test_benchmarks": test_benchmarks,
         "top_global_features": top_features,
         "total_duration_seconds": round(time.perf_counter() - t0, 2),
     }
-    settings.metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    atomic_write_text(settings.metadata_path, json.dumps(metadata, indent=2) + "\n")
 
     print("\n=== Validation Benchmarks ===")
     for name, m in val_benchmarks.items():

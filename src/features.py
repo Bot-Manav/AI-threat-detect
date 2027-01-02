@@ -95,6 +95,8 @@ DEFAULT_CATEGORIES: dict[str, list[str]] = {
 # Granular NSL-KDD attack labels -> 4 standard MIT Lincoln Labs / NSL-KDD attack categories
 ATTACK_CATEGORY_MAP: dict[str, str] = {
     "normal": "Normal",
+    "benign": "Normal",
+    "safe": "Normal",
     "anomaly": "Anomaly",
     # DoS
     "back": "DoS", "land": "DoS", "neptune": "DoS", "pod": "DoS",
@@ -293,6 +295,6 @@ SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
 
 
 def map_attack_category(raw_label: str) -> str:
-    """Map raw NSL-KDD label (e.g., 'neptune', 'normal') to high-level category."""
+    """Map raw NSL-KDD label (e.g., 'neptune', 'normal', 'benign') to high-level category."""
     cleaned = str(raw_label).strip().lower().rstrip(".")
-    return ATTACK_CATEGORY_MAP.get(cleaned, "Anomaly" if cleaned not in {"0", "normal", "safe"} else "Normal")
+    return ATTACK_CATEGORY_MAP.get(cleaned, "Anomaly" if cleaned not in {"0", "normal", "safe", "benign"} else "Normal")

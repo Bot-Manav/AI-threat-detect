@@ -3,22 +3,27 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="csrf-token" content="{{ csrf_token }}" />
     <title>{% block title %}AI threat detect{% endblock %}</title>
+    {% if not offline_mode %}
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    {% endif %}
     <link rel="stylesheet" href="{{ url_for('static', filename='css/soc.css') }}" />
     <link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}" />
     <link rel="stylesheet" href="{{ url_for('static', filename='css/shell.css') }}" />
     <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" defer></script>
+    {% if not offline_mode %}
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" crossorigin="anonymous" defer></script>
+    {% endif %}
     <script src="{{ url_for('static', filename='js/soc.js') }}" defer></script>
     <script src="{{ url_for('static', filename='js/shell.js') }}" defer></script>
     {% block head_extra %}{% endblock %}
 </head>
 {% set tools = ['requests', 'incidents', 'attackers', 'console', 'history', 'analytics', 'explanation'] %}
 {% set crumbs = {
-    'traffic': ('Monitor', 'Web Traffic'), 'sites': ('Monitor', 'Sites & Setup'), 'requests': ('Tools', 'All Requests'),
+    'traffic': ('Monitor', 'Web Traffic'), 'sites': ('Monitor', 'Sites & Setup'), 'data': ('Monitor', 'Data & Training'), 'requests': ('Tools', 'All Requests'),
     'incidents': ('Tools', 'Incidents'), 'attackers': ('Tools', 'Attackers & Response'), 'console': ('Tools', 'Flow Inspector'),
     'history': ('Tools', 'Triage Queue'), 'analytics': ('Tools', 'Telemetry & Benchmarks'), 'explanation': ('Tools', 'TreeSHAP Report'),
     'help': ('Help', 'How to use this system')} %}
@@ -26,6 +31,7 @@
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 {%- if name == 'pulse' %}<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
 {%- elif name == 'globe' %}<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20z"/>
+{%- elif name == 'database' %}<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>
 {%- elif name == 'tools' %}<path d="M14.7 6.3a4 4 0 0 0 5 5L21 17l-4 4-5.7-1.3a4 4 0 0 0-5-5L3 8l4-4z"/>
 {%- elif name == 'list' %}<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>
 {%- elif name == 'alert' %}<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>
@@ -38,6 +44,7 @@
 {%- endif %}</svg>
 {%- endmacro %}
 <body data-page="{{ active_page }}">
+<a class="skip-link" href="#mainContent">Skip to main content</a>
 <div class="app-shell" id="appShell">
     <aside class="sidebar" id="sidebar" aria-label="Main navigation">
         <a href="{{ url_for('web.traffic_page') }}" class="brand">
@@ -50,6 +57,7 @@
         <div class="side-label">Monitor</div>
         <a href="{{ url_for('web.traffic_page') }}" class="side-link primary {{ 'active' if active_page == 'traffic' }}">{{ ico('pulse') }} Monitor Web Traffic<span class="side-count" id="navFlagged" hidden></span></a>
         <a href="{{ url_for('web.sites_page') }}" class="side-link primary {{ 'active' if active_page == 'sites' }}">{{ ico('globe') }} Sites &amp; Setup</a>
+        <a href="{{ url_for('web.data_page') }}" class="side-link primary {{ 'active' if active_page == 'data' }}">{{ ico('database') }} Data &amp; Training</a>
 
         <div class="side-label">Workspace</div>
         <div class="side-group {{ 'open' if active_page in tools }}" id="toolsGroup">
@@ -115,7 +123,7 @@
             </button>
         </header>
 
-        <main class="soc-main">
+        <main class="soc-main" id="mainContent">
             {% block content %}{% endblock %}
         </main>
     </div>

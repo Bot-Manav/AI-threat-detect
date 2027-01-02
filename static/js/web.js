@@ -18,7 +18,9 @@
         return n;
     }
     async function api(url, opts = {}) {
-        const r = await fetch(url, { ...opts, headers: { ...HDR, ...(opts.headers || {}) } });
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        const extra = meta && meta.content ? { "X-CSRF-Token": meta.content } : {};
+        const r = await fetch(url, { ...opts, headers: { ...HDR, ...extra, ...(opts.headers || {}) } });
         const j = await r.json().catch(() => ({ success: false, error: "Bad response" }));
         if (!r.ok || j.success === false) throw new Error(j.error || `HTTP ${r.status}`);
         return j;
@@ -28,7 +30,8 @@
     const sevBadge = (s) => el("span", { class: `badge badge-${(s || "info").toLowerCase()}`, text: s || "INFO" });
     const trunc = (s, n) => (s && s.length > n ? s.slice(0, n) + "…" : s || "");
     function copy(text, btn) {
-        navigator.clipboard.writeText(text).then(() => { const o = btn.textContent; btn.textContent = "Copied"; setTimeout(() => (btn.textContent = o), 1200); });
+        if (!navigator.clipboard) return;
+        navigator.clipboard.writeText(text).then(() => { const o = btn.textContent; btn.textContent = "Copied"; setTimeout(() => (btn.textContent = o), 1200); }).catch(() => {});
     }
     function showErr(id, msg) { const b = $(id); if (!b) return; b.textContent = msg; b.classList.remove("hidden"); setTimeout(() => b.classList.add("hidden"), 7000); }
 
@@ -78,6 +81,7 @@
             el("b", { text: `${e.severity} · ${e.category}` }), el("span", { text: `${e.client_ip || "?"} ${trunc(e.url, 60)}` }));
         const kill = () => { t.classList.add("out"); setTimeout(() => t.remove(), 300); };
         t.addEventListener("click", () => { open(e.id); kill(); });
+        t.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); open(e.id); kill(); } });
         stack.append(t); while (stack.children.length > 4) stack.firstChild.remove();
         setTimeout(kill, 7000);
     }
@@ -214,40 +218,71 @@
             if (!j.events.length) body.append(el("tr", {}, el("td", { colspan: 8, class: "muted-cell", text: since() ? "Nothing new since you cleared the screen." : "No matching events yet." })));
             primed = true;
         }
+        let pollBusy = false;
         async function poll() {
-            if (paused) return;
+            if (paused || pollBusy || document.hidden) return;
+            pollBusy = true;
             try {
-                const j = await api(`/api/v1/web/events?limit=200&since_id=${lastId}&` + filters());
+                // Ascending order guarantees no intermediate alerts are skipped under burst load
+                const order = lastId > 0 ? "&order=asc" : "";
+                const j = await api(`/api/v1/web/events?limit=200&since_id=${lastId}${order}&` + filters());
                 if (j.events.length) {
                     clearPlaceholder();
-                    [...j.events].reverse().forEach((e) => {
-                        body.prepend(row(e)); lastId = Math.max(lastId, e.id);
+                    const ordered = lastId > 0 ? j.events : [...j.events].reverse();
+                    ordered.forEach((e) => {
+                        body.prepend(row(e));
+                        lastId = Math.max(lastId, e.id);
                         if (e.severity === "CRITICAL" || e.severity === "HIGH") toast(e, detail.open);
                     });
                     while (body.children.length > 400) body.lastChild.remove();
+                    if (body.lastChild && body.lastChild.dataset?.id) {
+                        oldestId = Number(body.lastChild.dataset.id) || oldestId;
+                    }
                 }
                 $("livePill").classList.remove("offline"); $("liveText").textContent = "live";
             } catch { $("livePill").classList.add("offline"); $("liveText").textContent = "disconnected"; }
+            finally { pollBusy = false; }
         }
-        /* ---- world map of attack origins (offline outline + bubbles) ---- */
+        /* ---- world map of attack origins (incremental SVG update; coastline built once) ---- */
         const NS = "http://www.w3.org/2000/svg";
-        let world = null;
+        let world = null, worldFailed = false, mapSvg = null, mapDotsLayer = null;
         async function drawMap(origins) {
-            const box = $("worldMap"); if (!box) return;
-            if (!world) { try { world = await (await fetch("/api/v1/web/map/world.json")).json(); } catch (e) { return; } }
+            const box = $("worldMap"); if (!box || worldFailed) return;
+            if (!world) {
+                try {
+                    const r = await fetch("/api/v1/web/map/world.json");
+                    if (!r.ok) { worldFailed = true; return; }
+                    world = await r.json();
+                } catch { worldFailed = true; return; }
+            }
+            if (!mapSvg) {
+                mapSvg = document.createElementNS(NS, "svg");
+                mapSvg.setAttribute("viewBox", `0 0 ${world.w} ${world.h}`);
+                mapSvg.setAttribute("class", "map-svg");
+                mapSvg.setAttribute("aria-hidden", "true");
+                const land = document.createElementNS(NS, "path");
+                land.setAttribute("d", world.d); land.setAttribute("class", "map-land");
+                mapDotsLayer = document.createElementNS(NS, "g");
+                mapSvg.append(land, mapDotsLayer);
+                box.replaceChildren(mapSvg);
+            }
             const proj = (lon, lat) => [(lon + 180) / 360 * world.w, (world.top - Math.max(world.bot, Math.min(world.top, lat))) / (world.top - world.bot) * world.h];
-            const svg = document.createElementNS(NS, "svg");
-            svg.setAttribute("viewBox", `0 0 ${world.w} ${world.h}`); svg.setAttribute("class", "map-svg"); svg.setAttribute("aria-hidden", "true");
-            const land = document.createElementNS(NS, "path"); land.setAttribute("d", world.d); land.setAttribute("class", "map-land"); svg.append(land);
             const max = Math.max(1, ...origins.map((o) => o.threats)), nowS = Date.now() / 1000;
+            const frag = document.createDocumentFragment();
             origins.filter((o) => o.lat != null).forEach((o) => {
                 const [x, y] = proj(o.lon, o.lat), r = 5 + 20 * Math.sqrt(o.threats / max);
-                const g = document.createElementNS(NS, "g"); g.setAttribute("class", "map-dot" + (o.high ? " hot" : "") + (nowS - o.last_ts < 120 ? " live" : ""));
-                const c = document.createElementNS(NS, "circle"); c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", r.toFixed(1));
-                const t = document.createElementNS(NS, "title"); t.textContent = `${o.name}: ${o.threats} threats from ${o.ips} IPs`;
-                g.append(c, t); svg.append(g);
+                const g = document.createElementNS(NS, "g");
+                g.setAttribute("class", "map-dot" + (o.high ? " hot" : "") + (nowS - o.last_ts < 120 ? " live" : ""));
+                const c = document.createElementNS(NS, "circle");
+                c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", r.toFixed(1));
+                const t = document.createElementNS(NS, "title");
+                t.textContent = `${o.name} (approx. country): ${o.threats} threats from ${o.ips} IPs`;
+                g.append(c, t); frag.append(g);
             });
-            box.replaceChildren(svg);
+            mapDotsLayer.replaceChildren(frag);
+            box.setAttribute("aria-label", origins.length
+                ? `World map of approximate attack origins: ${origins.length} countries`
+                : "World map of approximate attack origins: no data");
         }
         function drawOrigins(origins) {
             const list = $("originList"); if (!list) return;
@@ -359,8 +394,9 @@
             j.events.forEach((e) => { body.append(row(e)); oldestId = Math.min(oldestId, e.id); });
         });
         const paintBanner = bindClear($("fClear"), $("fRecall"), $("fSite"), () => { loadInitial(); refresh(); });
-        loadInitial().then(poll); refresh();
-        setInterval(poll, 2000); setInterval(refresh, 5000);
+        loadInitial().then(poll).catch(() => {}); refresh();
+        setInterval(poll, 2000); setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+        document.addEventListener("visibilitychange", () => { if (!document.hidden) { poll(); refresh(); } });
     }
 
     /* ======================= ALL REQUESTS PAGE ======================= */
@@ -425,18 +461,26 @@
             if (!j.events.length) body.append(el("tr", {}, el("td", { colspan: 9, class: "muted-cell", text: since() ? "Nothing new since you cleared the screen." : "No requests match. Connect a site and send it traffic." })));
             primed = true; counters();
         }
+        let pollBusy = false;
         async function poll() {
-            if (paused) return;
+            if (paused || pollBusy || document.hidden) return;
+            pollBusy = true;
             try {
-                const j = await api(`/api/v1/web/events?limit=200&since_id=${lastId}&` + filters());
+                const order = lastId > 0 ? "&order=asc" : "";
+                const j = await api(`/api/v1/web/events?limit=200&since_id=${lastId}${order}&` + filters());
                 if (j.events.length) {
                     const ph = body.querySelector(".muted-cell"); if (ph) ph.closest("tr").remove();
-                    [...j.events].reverse().forEach((e) => { put(e, "new"); lastId = Math.max(lastId, e.id); });
+                    const ordered = lastId > 0 ? j.events : [...j.events].reverse();
+                    ordered.forEach((e) => { put(e, "new"); lastId = Math.max(lastId, e.id); });
                     while (body.children.length > 500) { const last = body.lastChild; shown.delete(Number(last.dataset.id)); last.remove(); }
+                    if (body.lastChild && body.lastChild.dataset?.id) {
+                        oldestId = Number(body.lastChild.dataset.id) || oldestId;
+                    }
                     counters();
                 }
                 $("livePill").classList.remove("offline"); $("liveText").textContent = "live";
             } catch { $("livePill").classList.add("offline"); $("liveText").textContent = "disconnected"; }
+            finally { pollBusy = false; }
         }
         $("vSeg").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { verdict = b.dataset.v; $("vSeg").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b)); reloadRows(); }));
         ["rSite", "rCat"].forEach((id) => $(id).addEventListener("change", () => { reloadRows(); loadStats(); paintBanner(); }));
@@ -453,11 +497,17 @@
             const head = ["time", "verdict", "risk", "method", "url", "client_ip", "country", "http_status", "category", "analyst_mark"];
             const lines = [head.join(",")];
             [...shown.values()].sort((a, b) => b.id - a.id).forEach((e) => lines.push([new Date(e.ts * 1000).toISOString(), isFlagged(e) ? (e.feedback === "fn" ? "missed_by_ai" : e.severity) : "clean", e.risk, e.method, e.url, e.client_ip, e.country, e.status_code, e.category, e.feedback || ""].map(cell).join(",")));
-            const a = el("a", { href: URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" })), download: "requests.csv" }); document.body.append(a); a.click(); a.remove();
+            const blobUrl = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+            const a = el("a", { href: blobUrl, download: "requests.csv" });
+            document.body.append(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         });
         const paintBanner = bindClear($("rClear"), $("rRecall"), $("rSite"), () => reloadRows());
-        reloadRows().then(() => { const o = Number(params.get("open")); if (o) detail.open(o); });
-        loadStats(); setInterval(poll, 2000); setInterval(loadStats, 10000);
+        reloadRows().then(() => { const o = Number(params.get("open")); if (o) detail.open(o); }).catch(() => {});
+        loadStats();
+        setInterval(poll, 2000);
+        setInterval(() => { if (!document.hidden) loadStats(); }, 10000);
+        document.addEventListener("visibilitychange", () => { if (!document.hidden) { poll(); loadStats(); } });
     }
 
     /* ======================= ATTACKERS PAGE ======================= */
@@ -597,11 +647,333 @@
         loadSites().then(loadSnips);
     }
 
+    /* ======================= ANALYST DATA & RETRAIN PAGE ======================= */
+    function initData() {
+        let labelFilter = "", lastScores = new Map(), pollTimer = null, wasRunning = false;
+        const setBanner = (id, msg, timeoutMs = 7000) => {
+            const b = $(id); if (!b) return;
+            b.textContent = msg; b.classList.remove("hidden");
+            if (timeoutMs > 0) setTimeout(() => b.classList.add("hidden"), timeoutMs);
+        };
+        const clearBanners = () => { $("cdErr")?.classList.add("hidden"); $("cdOk")?.classList.add("hidden"); };
+        const showOk = (msg) => { $("cdErr")?.classList.add("hidden"); setBanner("cdOk", msg, 8000); };
+        const showFail = (msg) => { $("cdOk")?.classList.add("hidden"); setBanner("cdErr", msg, 9000); };
+
+        // Sync label -> default family so benign defaults to "normal"
+        const syncLabelFamily = (lblSel, famSel) => {
+            lblSel.addEventListener("change", () => {
+                if (lblSel.value === "0") { famSel.value = "normal"; famSel.disabled = true; }
+                else { famSel.disabled = false; if (famSel.value === "normal") famSel.value = "anomalous"; }
+            });
+        };
+        syncLabelFamily($("sdLabel"), $("sdFamily"));
+        syncLabelFamily($("bdLabel"), $("bdFamily"));
+        syncLabelFamily($("udLabel"), $("udFamily"));
+
+        // Mode tabs (single / bulk / upload)
+        const forms = { single: $("singleDataForm"), bulk: $("bulkDataForm"), upload: $("uploadDataForm") };
+        document.querySelectorAll("[data-dmode]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const mode = btn.dataset.dmode;
+                document.querySelectorAll("[data-dmode]").forEach((b) => {
+                    const active = b === btn;
+                    b.classList.toggle("active", active);
+                    b.setAttribute("aria-selected", active ? "true" : "false");
+                });
+                Object.entries(forms).forEach(([k, f]) => f.classList.toggle("hidden", k !== mode));
+            });
+        });
+
+        function renderStats(stats, model) {
+            if (stats) {
+                $("cdTotal").textContent = Number(stats.total || 0).toLocaleString();
+                $("cdSplit").textContent = `${stats.malicious || 0} malicious · ${stats.benign || 0} benign`;
+                $("cdPending").textContent = Number(stats.pending_retrain || 0).toLocaleString();
+            }
+            if (model && model.version) {
+                $("cdModelVer").textContent = `v${model.version}`;
+                $("cdModelRows").textContent = `${Number(model.rows || 0).toLocaleString()} training rows`;
+                $("rtTrainedAt").textContent = model.trained_at || "unknown";
+                $("rtCustomInModel").textContent = String(model.analyst_custom_rows ?? (model.sources?.analyst_custom || 0));
+                $("rtFeedbackInModel").textContent = String(model.feedback_rows ?? (model.sources?.feedback || 0));
+                const v = model.validation_in_distribution;
+                if (v) {
+                    $("cdModelAuc").textContent = Number(v.auc).toFixed(4);
+                    $("cdModelMetrics").textContent = `recall ${(v.recall * 100).toFixed(1)}% · FPR ${(v.fpr * 100).toFixed(2)}%`;
+                }
+                const box = $("sourceBars");
+                if (box && model.sources) {
+                    box.replaceChildren();
+                    const entries = Object.entries(model.sources).sort((a, b) => b[1] - a[1]);
+                    const maxVal = Math.max(1, ...entries.map((e) => Number(e[1]) || 0));
+                    if (!entries.length) {
+                        box.append(el("div", { class: "muted-cell", text: "No training source data yet." }));
+                    }
+                    entries.forEach(([k, n]) => {
+                        const pct = Math.max(2, Math.round((Number(n) / maxVal) * 100));
+                        box.append(el("div", { class: "bar-row" },
+                            el("span", { class: "mono", text: k }),
+                            el("span", { class: "bar-track" }, el("span", { class: "bar-fill", style: `width:${pct}%` })),
+                            el("span", { class: "mono", text: Number(n).toLocaleString() })));
+                    });
+                }
+            }
+        }
+
+        function renderRows(entries) {
+            const tbody = $("cdBody");
+            tbody.replaceChildren();
+            if (!entries.length) {
+                tbody.append(el("tr", {}, el("td", { colspan: 9, class: "muted-cell", text: "No analyst-collected samples match this filter yet." })));
+                return;
+            }
+            entries.forEach((r) => {
+                const isMal = Number(r.label) === 1;
+                const sc = lastScores.get(r.id);
+                const verdictCell = sc
+                    ? el("td", {},
+                        el("span", { class: sc.matches_label ? "match-ok" : "match-miss", text: sc.is_threat ? `Flagged (${sc.category})` : "Clean" }),
+                        el("div", { class: "field-hint mono", text: `ML ${(sc.ml_prob * 100).toFixed(1)}% · sig ${(sc.sig_score * 100).toFixed(0)}%` }))
+                    : el("td", { class: "muted-cell", text: "—" });
+                const riskCell = sc
+                    ? el("td", {}, sevBadge(sc.severity), el("span", { class: "mono", text: ` ${Math.round(sc.risk)}` }))
+                    : el("td", { class: "mono muted-cell", text: "—" });
+                tbody.append(el("tr", {},
+                    el("td", { class: "mono", text: r.ts ? fmtDT(r.ts) : "—" }),
+                    el("td", {}, el("span", { class: `badge ${isMal ? "badge-high" : "badge-low"}`, text: isMal ? "MALICIOUS" : "BENIGN" })),
+                    el("td", { class: "mono", text: r.family || (isMal ? "anomalous" : "normal") }),
+                    el("td", { class: "mono", text: r.method || "GET" }),
+                    el("td", { class: "req-cell mono", title: r.url + (r.body ? "\nBody: " + r.body : ""), text: trunc(r.url, 80) }),
+                    el("td", { class: "why-cell", title: r.note || "", text: r.note ? trunc(r.note, 48) : "—" }),
+                    verdictCell,
+                    riskCell,
+                    el("td", { style: "text-align:right" },
+                        el("button", {
+                            class: "btn-danger-ghost",
+                            type: "button",
+                            text: "Delete",
+                            onclick: async () => {
+                                if (!confirm(`Remove sample ${trunc(r.url, 60)} from the dataset?`)) return;
+                                try {
+                                    const j = await api(`/api/v1/web/custom-data/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+                                    lastScores.delete(r.id);
+                                    renderStats(j.stats);
+                                    showOk("Sample removed from dataset.");
+                                    loadData();
+                                } catch (x) { showFail(x.message); }
+                            },
+                        }))));
+            });
+        }
+
+        function currentQuery() {
+            const p = new URLSearchParams();
+            if (labelFilter) p.set("label", labelFilter);
+            if ($("cdFamFilter").value) p.set("family", $("cdFamFilter").value);
+            if ($("cdSearch").value.trim()) p.set("q", $("cdSearch").value.trim());
+            p.set("limit", "200");
+            return p;
+        }
+
+        async function loadData() {
+            try {
+                const j = await api("/api/v1/web/custom-data?" + currentQuery());
+                renderStats(j.stats, j.model);
+                renderRows(j.entries || []);
+            } catch (x) { showFail(x.message); }
+        }
+
+        async function runScore(silent = false) {
+            const btn = $("scoreBtn");
+            btn.disabled = true;
+            try {
+                const body = {
+                    label: labelFilter || undefined,
+                    family: $("cdFamFilter").value || undefined,
+                    q: $("cdSearch").value.trim() || undefined,
+                    limit: 200,
+                };
+                const j = await api("/api/v1/web/custom-data/score", { method: "POST", body: JSON.stringify(body) });
+                lastScores = new Map((j.scores || []).map((s) => [s.id, s]));
+                const accTxt = j.accuracy !== null ? `${(j.accuracy * 100).toFixed(1)}% label agreement (${j.matched_label}/${j.total_scored})` : "no samples scored";
+                const engineTxt = j.detector_ready ? `model v${j.model_version}` : "rules-only";
+                $("cdScoreSummary").textContent = `Scored with ${engineTxt}: ${accTxt}`;
+                if (!silent) showOk(`Ran active detector (${engineTxt}) on ${j.total_scored} sample(s): ${accTxt}.`);
+                await loadData();
+            } catch (x) {
+                if (!silent) showFail(x.message);
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        function paintRetrain(rt, model, custom) {
+            const badge = $("retrainBadge"), prog = $("rtProgress"), info = $("rtInfo"), btn = $("retrainBtn");
+            const st = rt.state || "idle";
+            badge.textContent = st.toUpperCase();
+            badge.className = "badge " + ({ running: "badge-high", succeeded: "badge-low", failed: "badge-critical" }[st] || "badge-info");
+            $("rtStateText").textContent = rt.message || st;
+            renderStats(custom, model);
+            const running = st === "running";
+            btn.disabled = running;
+            prog.classList.toggle("hidden", !running);
+            if (running) {
+                info.classList.remove("hidden");
+                info.textContent = `Training in progress (${rt.elapsed_s || 0}s elapsed) — ${rt.message}`;
+                wasRunning = true;
+                if (!pollTimer) pollTimer = setInterval(pollRetrain, 2000);
+            } else {
+                if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                if (st === "succeeded") {
+                    info.classList.remove("hidden");
+                    info.textContent = rt.message;
+                    if (wasRunning) {
+                        wasRunning = false;
+                        showOk(rt.message);
+                        runScore(true);
+                    }
+                } else if (st === "failed") {
+                    info.classList.add("hidden");
+                    if (wasRunning) { wasRunning = false; showFail(`${rt.message} ${rt.error || ""}`); }
+                } else {
+                    info.classList.add("hidden");
+                }
+            }
+        }
+
+        async function pollRetrain() {
+            try {
+                const j = await api("/api/v1/web/retrain/status");
+                paintRetrain(j.retrain, j.model, j.custom);
+            } catch { /* transient poll failure */ }
+        }
+
+        // Single submit
+        $("singleDataForm").addEventListener("submit", async (ev) => {
+            ev.preventDefault(); clearBanners();
+            const btn = $("sdSubmit"); btn.disabled = true;
+            try {
+                const j = await api("/api/v1/web/custom-data", {
+                    method: "POST",
+                    body: JSON.stringify({
+                        mode: "single",
+                        label: Number($("sdLabel").value),
+                        family: $("sdFamily").value,
+                        method: $("sdMethod").value,
+                        url: $("sdUrl").value,
+                        body: $("sdBody").value,
+                        user_agent: $("sdUa").value,
+                        note: $("sdNote").value,
+                    }),
+                });
+                if (j.added) {
+                    showOk(`Added ${j.added} sample to ${j.path}. Click "Re-train & run model" when ready.`);
+                    $("sdUrl").value = ""; $("sdBody").value = ""; $("sdNote").value = "";
+                } else {
+                    showOk(`Sample already exists in dataset (${j.duplicates} duplicate skipped).`);
+                }
+                renderStats(j.stats);
+                await loadData();
+            } catch (x) { showFail(x.message); }
+            finally { btn.disabled = false; }
+        });
+
+        // Bulk submit
+        $("bulkDataForm").addEventListener("submit", async (ev) => {
+            ev.preventDefault(); clearBanners();
+            const btn = $("bdSubmit"); btn.disabled = true;
+            try {
+                const j = await api("/api/v1/web/custom-data", {
+                    method: "POST",
+                    body: JSON.stringify({
+                        mode: "bulk",
+                        label: Number($("bdLabel").value),
+                        family: $("bdFamily").value,
+                        format: $("bdFormat").value,
+                        text: $("bdText").value,
+                        note: $("bdNote").value,
+                    }),
+                });
+                showOk(`Added ${j.added} sample(s) to ${j.path} (${j.duplicates || 0} duplicates, ${j.skipped || 0} skipped).`);
+                $("bdText").value = ""; $("bdNote").value = "";
+                renderStats(j.stats);
+                await loadData();
+            } catch (x) { showFail(x.message); }
+            finally { btn.disabled = false; }
+        });
+
+        // File upload submit (multipart — do not force JSON Content-Type)
+        $("uploadDataForm").addEventListener("submit", async (ev) => {
+            ev.preventDefault(); clearBanners();
+            const file = $("udFile").files?.[0];
+            if (!file) return showFail("Choose a .txt, .csv, or .jsonl file first.");
+            const btn = $("udSubmit"); btn.disabled = true;
+            try {
+                const fd = new FormData();
+                fd.append("file", file);
+                fd.append("label", $("udLabel").value);
+                fd.append("family", $("udFamily").value);
+                fd.append("method", $("udMethod").value);
+                fd.append("note", $("udNote").value);
+                const meta = document.querySelector('meta[name="csrf-token"]');
+                const headers = { "X-Requested-With": "soc-dashboard" };
+                if (meta && meta.content) headers["X-CSRF-Token"] = meta.content;
+                const r = await fetch("/api/v1/web/custom-data/upload", { method: "POST", body: fd, headers });
+                const j = await r.json().catch(() => ({ success: false, error: "Bad response" }));
+                if (!r.ok || j.success === false) throw new Error(j.error || `HTTP ${r.status}`);
+                showOk(`Uploaded ${j.added} sample(s) to ${j.path} (${j.duplicates || 0} duplicates, ${j.skipped || 0} skipped).`);
+                $("udFile").value = ""; $("udNote").value = "";
+                renderStats(j.stats);
+                await loadData();
+            } catch (x) { showFail(x.message); }
+            finally { btn.disabled = false; }
+        });
+
+        // Re-train & run model
+        $("retrainBtn").addEventListener("click", async () => {
+            clearBanners();
+            const btn = $("retrainBtn"); btn.disabled = true;
+            try {
+                const j = await api("/api/v1/web/retrain", {
+                    method: "POST",
+                    body: JSON.stringify({
+                        include_feedback: $("optFeedback").checked,
+                        include_extra: $("optExtra").checked,
+                    }),
+                });
+                wasRunning = true;
+                paintRetrain(j.retrain);
+                showOk("Re-training started in the background. The live model will reload automatically when done.");
+            } catch (x) {
+                btn.disabled = false;
+                showFail(x.message);
+                pollRetrain();
+            }
+        });
+
+        $("scoreBtn").addEventListener("click", () => runScore(false));
+        $("cdRefresh").addEventListener("click", loadData);
+        $("cdFamFilter").addEventListener("change", loadData);
+        let searchTimer;
+        $("cdSearch").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadData, 250); });
+        $("cdLabelSeg").querySelectorAll("button").forEach((b) => {
+            b.addEventListener("click", () => {
+                labelFilter = b.dataset.l || "";
+                $("cdLabelSeg").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+                loadData();
+            });
+        });
+
+        loadData();
+        pollRetrain();
+    }
+
     document.addEventListener("DOMContentLoaded", () => {
         if ($("feedBody")) initTraffic();
         if ($("reqBody")) initRequests();
         if ($("atkBody")) initAttackers();
         if ($("incBody")) initIncidents();
         if ($("siteForm")) initSites();
+        if ($("dataWorkspace")) initData();
     });
 })();

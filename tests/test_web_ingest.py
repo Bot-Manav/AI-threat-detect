@@ -18,7 +18,6 @@ SQLI = "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--"
 def env(tmp_path: Path):
     app = create_app(db_path=tmp_path / "t.db", engine=get_engine(), rate_limit_per_min=1000)
     app.config["TESTING"] = True
-    app.config["DEV_ALLOW_NO_AUTH"] = True
     with app.test_client() as c:
         r = c.post("/api/v1/web/sites", json={"name": "xyz", "domain": "xyz.com"}, headers=CSRF)
         assert r.status_code == 200

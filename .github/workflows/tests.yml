@@ -1,7 +1,5 @@
 name: tests
 on: [push, pull_request]
-permissions:
-  contents: read
 jobs:
   pytest:
     runs-on: ubuntu-latest
@@ -9,6 +7,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip }
-      - run: pip install -r requirements.txt
-      - run: python -m src.deploy --setup-only   # fetches data + trains both models
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m src.deploy --setup-only   # fetches data + trains both models + writes checksums.json
       - run: python -m pytest tests -q
+      - name: Security & dependency audit (advisory)
+        continue-on-error: true
+        run: |
+          pip-audit -r requirements.txt
+          bandit -r src tools -ll -q

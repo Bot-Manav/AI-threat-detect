@@ -91,8 +91,10 @@ def extract_ioc_findings(raw_row: dict[str, Any]) -> list[str]:
         findings.append("Root shell obtained inside session (root_shell=1).")
     if float(raw_row.get("su_attempted", 0)) > 0:
         findings.append(f"Privilege switch attempted (su_attempted={int(raw_row['su_attempted'])}).")
-    if float(raw_row.get("num_failed_logins", 0)) >= 2:
-        findings.append(f"Repeated authentication failures ({int(raw_row['num_failed_logins'])} failed logins).")
+    if float(raw_row.get("num_failed_logins", 0)) >= 1:
+        n_fail = int(raw_row["num_failed_logins"])
+        label = "Failed authentication attempt" if n_fail == 1 else "Repeated authentication failures"
+        findings.append(f"{label} ({n_fail} failed login{'s' if n_fail != 1 else ''}).")
     if str(raw_row.get("flag", "")).upper() == "S0" and float(raw_row.get("serror_rate", 0)) >= 0.5:
         findings.append("Half-open SYN flood pattern detected (flag=S0, high serror_rate).")
     if str(raw_row.get("flag", "")).upper() in {"REJ", "RSTR", "SH"} and float(raw_row.get("diff_srv_rate", 0)) >= 0.4:
@@ -151,13 +153,13 @@ def explain_single_prediction(
         top_drivers = ", ".join(f["display"] for f in top_factors[:3] if f["shap"] > 0) or "anomalous traffic pattern"
         summary = (
             f"Ensemble classified flow as {attack_category} threat ({risk_score:.1f}% risk, {severity} severity). "
-            f"Primary drivers: {top_drivers}."
+            f"Primary XGBoost TreeSHAP drivers: {top_drivers}."
         )
     else:
         top_safe = ", ".join(f["display"] for f in top_factors[:3] if f["shap"] < 0) or "baseline flow profile"
         summary = (
             f"Ensemble classified flow as Normal ({risk_score:.1f}% threat probability, {severity} risk). "
-            f"Consistent with benign signals: {top_safe}."
+            f"Consistent with benign XGBoost TreeSHAP signals: {top_safe}."
         )
 
     playbook = MITIGATION_PLAYBOOKS.get(attack_category if prediction == 1 else "Normal", MITIGATION_PLAYBOOKS["Anomaly"])

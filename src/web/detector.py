@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 
 from src.config import settings
-from src.model_integrity import safe_joblib_load
+from src.security import verify_model_integrity
 from src.web.http_event import HttpEvent
 from src.web.ml_features import NUMERIC_NAMES, numeric_features, numeric_matrix, payload_text
 from src.web.signatures import Hit, combine_weights, dominant_category, scan_event
@@ -22,7 +23,8 @@ META_NAME = "web_model_metadata.json"
 # Detection profiles: the "which mistake is worse" knob. Default = balanced.
 PROFILES: dict[str, dict[str, float]] = {
     "balanced":  {"ml_cap": 0.62, "crit": 0.88, "high": 0.72, "med": 0.50, "low": 0.30, "thr_q": 0.995},
-    "sensitive": {"ml_cap": 0.74, "crit": 0.85, "high": 0.68, "med": 0.45, "low": 0.25, "thr_q": 0.99},
+    # ml_cap stays strictly below high (0.68) so ML-only alerts are capped at MEDIUM
+    "sensitive": {"ml_cap": 0.65, "crit": 0.85, "high": 0.68, "med": 0.45, "low": 0.25, "thr_q": 0.99},
     "strict":    {"ml_cap": 0.52, "crit": 0.90, "high": 0.78, "med": 0.55, "low": 0.35, "thr_q": 0.999},
 }
 
@@ -107,6 +109,38 @@ PLAYBOOKS: dict[str, list[str]] = {
         "No named signature matched; the ML model finds this request unlike normal traffic for this site.",
         "Review the request. Mark True Positive / False Positive so the model learns this site's normal.",
     ],
+    "NoSQL Injection": [
+        "Validate JSON/query input types strictly: reject objects/operators ($ne, $gt, $where, $regex) where strings/scalars are expected.",
+        "Disable server-side JavaScript execution ($where / $function) in MongoDB and use parameterized driver queries.",
+    ],
+    "JWT Attack": [
+        "Strictly allowlist the expected JWT signing algorithm server-side (never accept 'alg: none' or header-driven algorithm selection).",
+        "Reject embedded jwk/jku/x5u headers and sanitize 'kid' against an explicit key-ID allowlist.",
+    ],
+    "GraphQL Abuse": [
+        "Disable introspection (__schema / __type) in production environments.",
+        "Enforce query depth limits, alias limits, batch-size caps, and per-operation cost analysis.",
+    ],
+    "XSLT Injection": [
+        "Disable external entity resolution, document() URI loads, and script/extension namespaces in the XSLT processor.",
+        "Avoid compiling user-supplied XSLT stylesheets.",
+    ],
+    "CSV Injection": [
+        "Prefix untrusted exported spreadsheet cells beginning with =, +, -, @, tab, or CR with a single quote (').",
+        "Review export pipelines that stream raw request data to CSV/Excel.",
+    ],
+    "LaTeX Injection": [
+        "Run TeX engines in restricted/sandboxed mode with --no-shell-escape and disable \\input/\\write18 primitives.",
+        "Validate user-supplied text before compiling PDF/LaTeX documents.",
+    ],
+    "Prompt Injection": [
+        "Separate untrusted user input from system instructions and enforce least-privilege tool access with human confirmation.",
+        "Inspect model outputs and egress links before displaying or executing downstream actions.",
+    ],
+    "File Upload Abuse": [
+        "Enforce a strict server-side extension and MIME/magic-byte allowlist; reject double extensions and path separators.",
+        "Store uploads outside the web root using server-generated random filenames.",
+    ],
     "Evasion": ["Heavily encoded payloads are rarely legitimate; review the decoded request."],
 }
 
@@ -139,32 +173,57 @@ class Verdict:
 class WebThreatDetector:
     """Thread-safe inference wrapper. Loads the trained bundle once."""
 
-    def __init__(self, bundle_path: Path | None = None, profile: str | None = None) -> None:
+    def __init__(self, bundle_path: Path | None = None, profile: str | None = None,
+                 verify_integrity: bool = True) -> None:
         self.bundle_path = bundle_path or (settings.model_dir / BUNDLE_NAME)
         self.profile_name = profile or settings.detection_profile
         self.profile = PROFILES.get(self.profile_name, PROFILES["balanced"])
-        self.ready = self.bundle_path.exists()
+        self.ready = False
+        self.integrity_error: str | None = None
         self._lock = threading.Lock()
-        if not self.ready:
-            self.vec = self.text_clf = self.family_clf = self.stacker = None
-            self.thresholds: dict[str, float] = {"balanced": 0.8}
-            self.version = "rules-only"
-            return
-        b = safe_joblib_load(self.bundle_path, metadata_path=settings.model_dir / META_NAME)
-        self.vec = b["vectorizer"]
-        self.text_clf = b["text_clf"]
-        self.family_clf = b.get("family_clf")
-        self.stacker = b["stacker"]
-        self.thresholds = b["thresholds"]
-        self.version = b.get("version", "3.0.0")
-        if hasattr(self.stacker, "n_jobs"):
-            self.stacker.set_params(n_jobs=1)
+        self.vec = self.text_clf = self.family_clf = self.stacker = None
+        self.thresholds: dict[str, float] = {"balanced": 0.8}
+        self.version = "rules-only"
         self._ngram_names = None
+        if not self.bundle_path.exists():
+            return
+        if verify_integrity:
+            ok, reason = verify_model_integrity(
+                self.bundle_path,
+                model_dir=self.bundle_path.parent,
+                allow_unverified=settings.allow_unverified_models,
+            )
+            if not ok:
+                import logging
+                logging.getLogger("soc.detector").error(
+                    "Refusing to load web model bundle (%s); falling back to rules-only.", reason
+                )
+                self.integrity_error = reason
+                return
+        try:
+            b = joblib.load(self.bundle_path)
+            self.vec = b["vectorizer"]
+            self.text_clf = b["text_clf"]
+            self.family_clf = b.get("family_clf")
+            self.stacker = b["stacker"]
+            self.thresholds = b["thresholds"]
+            self.version = b.get("version", "3.0.0")
+            if hasattr(self.stacker, "n_jobs"):
+                self.stacker.set_params(n_jobs=1)
+            self.ready = True
+        except Exception as exc:
+            import logging
+            logging.getLogger("soc.detector").error(
+                "Failed loading web model bundle (%s); falling back to rules-only.", type(exc).__name__
+            )
+            self.integrity_error = f"Corrupt model bundle: {type(exc).__name__}"
 
     # ------------------------------------------------------------------ ML ---
     def ml_threshold(self, site_override: float | None = None) -> float:
         base = float(self.thresholds.get(self.profile_name, self.thresholds.get("balanced", 0.8)))
-        return max(base, site_override) if site_override else base
+        if site_override is not None:
+            return max(base, float(site_override))
+        return base
 
     def _ml_scores(self, events: list[HttpEvent], hits_list: list[list[Hit]]):
         texts = [payload_text(e) for e in events]
@@ -227,12 +286,20 @@ class WebThreatDetector:
         hits_list = [scan_event(e) for e in events]
         probs: np.ndarray | None = None
         Xt = None
+        fam_pred: list[str] = []
+        ngrams_by_i: dict[int, list[dict[str, Any]]] = {}
         if self.ready:
             with self._lock:
                 probs, Xt = self._ml_scores(events, hits_list)
-        fam_pred: list[str] = []
-        if self.ready and self.family_clf is not None:
-            fam_pred = list(self.family_clf.predict(Xt))
+                if self.family_clf is not None:
+                    fam_pred = [str(x) for x in self.family_clf.predict(Xt)]
+                if explain:
+                    for i, hits in enumerate(hits_list):
+                        sig = combine_weights(hits)
+                        p = float(probs[i])
+                        thr = self.ml_threshold((site_thresholds or [None] * len(events))[i])
+                        if self._fuse(sig, p, thr) >= self.profile["low"]:
+                            ngrams_by_i[i] = self._top_ngrams(Xt[i])
         out: list[Verdict] = []
         for i, (ev, hits) in enumerate(zip(events, hits_list)):
             sig = combine_weights(hits)
@@ -244,7 +311,7 @@ class WebThreatDetector:
             if not cat and p is not None and p >= thr:
                 cat = FAMILY_TO_CATEGORY.get(fam_pred[i], "Anomalous Request") if fam_pred else "Anomalous Request"
             cat = cat or "Normal"
-            ngr = self._top_ngrams(Xt[i]) if (explain and Xt is not None and risk >= self.profile["low"]) else []
+            ngr = ngrams_by_i.get(i, [])
             top = sorted(hits, key=lambda h: -h.weight)
             owasp = next((h.owasp for h in top if h.owasp), "")
             mitre = next((h.mitre for h in top if h.mitre), "")
@@ -253,7 +320,7 @@ class WebThreatDetector:
                 risk=round(risk * 100, 2), severity=sev, is_threat=is_threat, category=cat,
                 ml_prob=round(p, 4) if p is not None else 0.0, sig_score=round(sig, 4),
                 hits=[h.as_dict() for h in top[:8]], ngrams=ngr,
-                summary=self._summary(cat, sev, risk, top, p, thr), owasp=owasp, mitre=mitre,
+                summary=self._summary(cat, sev, risk, top, p, thr, self.profile["low"]), owasp=owasp, mitre=mitre,
             ))
         lat = (time.perf_counter() - t0) * 1000 / len(events)
         for v in out:
@@ -264,8 +331,9 @@ class WebThreatDetector:
         return self.analyze([ev], [site_threshold])[0]
 
     @staticmethod
-    def _summary(cat: str, sev: str, risk: float, hits: list[Hit], p: float | None, thr: float) -> str:
-        if risk < 0.30:
+    def _summary(cat: str, sev: str, risk: float, hits: list[Hit], p: float | None, thr: float,
+                 low_thr: float = 0.30) -> str:
+        if risk < low_thr:
             return "No attack indicators; request looks like normal site traffic."
         if hits:
             h = hits[0]

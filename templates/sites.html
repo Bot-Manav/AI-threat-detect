@@ -37,6 +37,8 @@
             {% else %}<p class="page-subtitle">No trained web model found: running on signatures only. Run <code>python -m src.web.train_web</code>.</p>{% endif %}
             <div class="section-subhead">Profile</div>
             <p class="page-subtitle">Set <code>DETECTION_PROFILE</code> in <code>.env</code>: <b>balanced</b> (default), <b>sensitive</b> (catch more, more alerts) or <b>strict</b> (fewer false alarms).</p>
+            <div class="section-subhead">Analyst training data</div>
+            <p class="page-subtitle"><a href="{{ url_for('web.data_page') }}">Add collected data &amp; re-train the model &rarr;</a></p>
         </div>
     </section>
 </div>

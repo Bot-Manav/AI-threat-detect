@@ -6,7 +6,10 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+from src.config import settings
+from src.security import canonical_ip, parse_trusted_networks, resolve_client_ip
 
 MAX_BODY_INSPECT = 64 * 1024
 MAX_FIELD_STORE = 2048
@@ -17,19 +20,71 @@ INSPECT_HEADERS = (
     "cookie", "accept", "accept-language", "accept-encoding", "origin", "content-type",
     "x-requested-with", "x-forwarded-proto", "authorization", "x-original-url", "x-rewrite-url",
     "client-ip", "true-client-ip", "forwarded", "via", "x-wap-profile", "referrer",
+    "x-middleware-subrequest", "host", "upgrade", "http2-settings", "transfer-encoding", "te",
+    "x-host", "x-forwarded-server", "x-forwarded-scheme", "x-http-host-override",
+    "x-http-method-override", "x-method-override", "x-original-method", "destination",
+    "soapaction", "x-rps-cat", "x-silock-transaction", "metadata-flavor", "metadata",
+    "next-action", "x-custom-ip-authorization",
 )
 
 REDACT_HEADERS = {
     "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token",
-    "x-csrf-token", "x-xsrf-token", "x-access-token",
+    "x-csrf-token", "x-xsrf-token", "x-access-token", "x-session-id", "x-sid", "x-user-id",
+    "x-jwt", "x-id-token", "x-refresh-token", "x-secret", "x-signature",
+    "referer", "referrer", "x-original-url", "x-rewrite-url", "forwarded",
 }
+
 SENSITIVE_PARAM = re.compile(
-    r"(pass(word|wd)?|pwd|secret|token|auth|session|sid|csrf|xsrf|api[_-]?key|credential|"
-    r"card|cc[_-]?num|cvv|cvc|iban|ssn|otp|pin)",
+    r"(pass(word|wd)?|pwd|secret|token|jwt|bearer|auth|session|sid|csrf|xsrf|"
+    r"api[_-]?key|reset[_-]?code|otp|pin|credential|card|cc[_-]?num|cvv|cvc|iban|ssn|"
+    r"e[-_]?mail|phone|mobile|dob|refresh|private|nonce|salt|sig(nature)?|"
+    r"(?:^|[_\-.])(?:code|key|mail|first_?name|last_?name|full_?name|address)(?:$|[_\-.]))",
     re.I,
 )
 
+# Value-based redaction for tokens/PII appearing inside arbitrary params or URLs
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]{12,}")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,12}\b")
+_SENSITIVE_QUERY_PAIR_RE = re.compile(
+    r"([?&])([^=&\s]+)=([^&\s#]*)",
+)
+
 _METHOD_RE = re.compile(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT|PROPFIND|[A-Z]{3,10})$")
+
+
+def redact_value_text(value: str) -> str:
+    """Mask JWTs, Bearer tokens, and email addresses appearing inside free-form text."""
+    if not value:
+        return value
+    out = _JWT_RE.sub("[jwt-redacted]", value)
+    out = _BEARER_RE.sub("Bearer [redacted]", out)
+    out = _EMAIL_RE.sub("[email-redacted]", out)
+    return out
+
+
+def redact_path_for_storage(path: str, max_len: int = 500) -> str:
+    if not path:
+        return "/"
+    return redact_value_text(path)[:max_len]
+
+
+def redact_url_for_storage(path: str, query: str, keep_query_names: set[str] | None = None,
+                           max_len: int = 1000) -> str:
+    """Return a storage-safe URL with sensitive query parameters, JWTs, and emails redacted."""
+    safe_path = redact_path_for_storage(path, max_len=min(500, max_len))
+    if not query:
+        return safe_path[:max_len]
+    keep = keep_query_names or set()
+
+    def _rep_pair(m: re.Match[str]) -> str:
+        sep, k, v = m.group(1), m.group(2), m.group(3)
+        if SENSITIVE_PARAM.search(k) and k not in keep:
+            return f"{sep}{k}=[redacted]"
+        return f"{sep}{k}={redact_value_text(v)}"
+
+    rebuilt_q = _SENSITIVE_QUERY_PAIR_RE.sub(_rep_pair, "?" + query)
+    return (safe_path + rebuilt_q)[:max_len]
 
 
 @dataclass
@@ -106,7 +161,13 @@ def _safe_qsl(s: str) -> list[tuple[str, str]]:
     try:
         return parse_qsl(s, keep_blank_values=True, encoding="latin-1", errors="replace", max_num_fields=200)
     except ValueError:
-        return [("query", s)]
+        # Exceeded max_num_fields: split defensively without dropping into an unredacted blob
+        parts = s.split("&", 200)[:200]
+        out: list[tuple[str, str]] = []
+        for p in parts:
+            k, sep, v = p.partition("=")
+            out.append((k or "query_overflow", v if sep else ""))
+        return out
 
 
 def _flatten_json(node: Any, prefix: str = "", depth: int = 0) -> Iterator[tuple[str, str]]:
@@ -150,13 +211,21 @@ def split_url(target: str) -> tuple[str, str, str | None]:
         host = sp.netloc or None
         path = sp.path or "/"
         query = sp.query
-        # '#' never reaches a server, but attackers still send it; keep it in the path
         if sp.fragment:
             path = f"{path}#{sp.fragment}"
     else:
         path, _, query = target.partition("?")
         path = path or "/"
     return path, query, host
+
+
+def _resolve_event_ip(peer_ip: str | None, headers: dict[str, str]) -> str | None:
+    trusted = parse_trusted_networks(settings.trusted_proxies)
+    if peer_ip:
+        resolved = resolve_client_ip(peer_ip, headers, trusted, trust_hops=settings.trusted_proxy_hops)
+        return canonical_ip(resolved) or str(peer_ip)[:64]
+    # No peer IP given: never blindly trust spoofable X-Forwarded-For/X-Real-IP
+    return None
 
 
 def from_dict(d: dict[str, Any], source: str = "api") -> HttpEvent:
@@ -178,13 +247,16 @@ def from_dict(d: dict[str, Any], source: str = "api") -> HttpEvent:
     body = d.get("body") or ""
     if not isinstance(body, str):
         body = json.dumps(body)
-    ip = d.get("client_ip") or d.get("ip") or d.get("remote_addr")
-    if not ip:
-        xff = headers.get("x-forwarded-for", "")
-        ip = xff.split(",")[0].strip() or headers.get("x-real-ip")
+    raw_ip = d.get("client_ip") or d.get("ip") or d.get("remote_addr")
+    if raw_ip is not None:
+        raw_ip_s = str(raw_ip).strip()
+        # Handle comma-separated XFF accidentally passed as client_ip only via trusted resolution
+        ip = _resolve_event_ip(raw_ip_s, headers) if "," not in raw_ip_s else None
+    else:
+        ip = None
     return HttpEvent(
         method=method, path=path, query=query, headers=headers, body=body[:MAX_BODY_INSPECT],
-        client_ip=str(ip) if ip else None,
+        client_ip=ip,
         host=str(d.get("host") or host_from_url or headers.get("host") or "") or None,
         ts=float(ts) if ts else None,
         status=_to_int(d.get("status")), bytes_out=_to_int(d.get("bytes_out") or d.get("bytes")),
@@ -243,11 +315,12 @@ def parse_log_line(line: str, source: str = "log") -> HttpEvent | None:
         headers["user-agent"] = m.group("ua")
     if m.group("referer") and m.group("referer") != "-":
         headers["referer"] = m.group("referer")
-    ip = m.group("ip")
+    peer_ip = m.group("ip")
     xff = (m.group("xff") or "").strip()
     if xff and xff != "-":
         headers["x-forwarded-for"] = xff
-        ip = xff.split(",")[0].strip() or ip
+    # Only trust forwarded headers when the TCP peer is in TRUSTED_PROXIES
+    ip = _resolve_event_ip(peer_ip, headers)
     return HttpEvent(
         method=m.group("method").upper(), path=path, query=query, headers=headers,
         client_ip=ip, ts=_parse_ts(m.group("ts")), status=_to_int(m.group("status")),
@@ -264,21 +337,30 @@ def _normalise_json_log(d: dict[str, Any]) -> dict[str, Any]:
         return None
     req = d.get("request")
     method, target = pick("method", "request_method", "RequestMethod"), pick("uri", "request_uri", "RequestPath", "url")
+    hdrs = dict(d.get("headers") or {})
     if isinstance(req, str) and " " in req:           # "GET /x HTTP/1.1"
         parts = req.split()
         method, target = method or parts[0], target or parts[1]
     elif isinstance(req, dict):                        # Caddy
         method = method or req.get("method")
         target = target or req.get("uri")
-        d = {**d, "headers": {k.lower(): (v[0] if isinstance(v, list) else v) for k, v in (req.get("headers") or {}).items()}}
+        hdrs = {k.lower(): (v[0] if isinstance(v, list) else v) for k, v in (req.get("headers") or {}).items()}
+    if pick("http_user_agent", "user_agent"):
+        hdrs["user-agent"] = pick("http_user_agent", "user_agent")
+    if pick("http_referer", "referer"):
+        hdrs["referer"] = pick("http_referer", "referer")
+    xff = pick("http_x_forwarded_for")
+    if xff:
+        hdrs["x-forwarded-for"] = str(xff)
+    # Prefer peer IP fields; strip port from Traefik ClientAddr; never blindly use XFF
+    raw_peer = pick("remote_addr", "client_ip", "ClientAddr", "remote_ip")
+    client_ip = canonical_ip(str(raw_peer)) if raw_peer else None
     return {
         "method": method, "url": target,
-        "client_ip": pick("remote_addr", "client_ip", "ClientAddr", "http_x_forwarded_for", "remote_ip"),
+        "client_ip": client_ip,
         "status": pick("status", "DownstreamStatus"), "bytes": pick("body_bytes_sent", "bytes_sent", "size"),
         "ts": pick("time_iso8601", "time_local", "ts", "time", "@timestamp"),
-        "headers": {**(d.get("headers") or {}),
-                    **({"user-agent": pick("http_user_agent", "user_agent")} if pick("http_user_agent", "user_agent") else {}),
-                    **({"referer": pick("http_referer", "referer")} if pick("http_referer", "referer") else {})},
+        "headers": hdrs,
         "host": pick("host", "http_host", "RequestHost"),
     }
 
@@ -286,31 +368,59 @@ def _normalise_json_log(d: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Privacy: what we persist
 # --------------------------------------------------------------------------- #
-def redact_for_storage(ev: HttpEvent, keep_names: set[str] | None = None) -> dict[str, Any]:
+def _mask_kv_fallback(raw: str) -> str:
+    """Safely redact key=value pairs and PII tokens in an unparseable/overflow body."""
+    if not raw:
+        return ""
+    masked = re.sub(
+        r"(?i)((?:pass(?:word|wd)?|pwd|secret|token|jwt|api[_-]?key|session|sid|otp|cvv|email)\s*[\"']?\s*[:=]\s*[\"']?)([^&,\s\"'}]+)",
+        r"\1[redacted]",
+        raw,
+    )
+    return redact_value_text(masked)[:MAX_FIELD_STORE]
+
+
+def redact_for_storage(
+    ev: HttpEvent,
+    keep_names: set[str] | None = None,
+    keep_targets: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     """Return a storage-safe view: secrets masked, sizes capped.
 
     Scoring always runs on the *raw* event (a SQLi payload in a ``password`` field is
-    still SQLi). Only what we persist is masked. Parameters that matched a signature are
-    kept (the payload is the evidence); every other value under a sensitive name is masked.
+    still SQLi). Only what we persist is masked. Use `keep_targets={(location, name)}`
+    so a signature hit in a query param never unmasks an unrelated body field of the
+    same name. Legacy `keep_names` is supported only as a fallback when `keep_targets` is None.
     """
-    keep_names = keep_names or set()
+    legacy_keep = keep_names or set()
 
-    def mask_params(pairs: list[tuple[str, str]]) -> list[list[str]]:
+    def _is_kept(loc: str, k: str) -> bool:
+        if keep_targets is not None:
+            return (loc, k) in keep_targets
+        return k in legacy_keep
+
+    def mask_params(loc: str, pairs: list[tuple[str, str]]) -> list[list[str]]:
         out = []
         for k, v in pairs[:60]:
-            if SENSITIVE_PARAM.search(k) and k not in keep_names:
+            if k in ("body", "query") and len(pairs) == 1:
+                out.append([k, _mask_kv_fallback(v)])
+            elif SENSITIVE_PARAM.search(k) and not _is_kept(loc, k):
                 out.append([k, "[redacted]"])
             else:
-                out.append([k, v[:MAX_FIELD_STORE]])
+                out.append([k, redact_value_text(v)[:MAX_FIELD_STORE]])
         return out
 
     headers = {}
     for k, v in ev.headers.items():
-        headers[k] = "[redacted]" if k in REDACT_HEADERS else v[:512]
+        headers[k] = "[redacted]" if k in REDACT_HEADERS else redact_value_text(v)[:512]
     return {
-        "method": ev.method, "path": ev.path[:MAX_FIELD_STORE], "host": ev.host,
-        "query_params": mask_params(ev.query_params()),
-        "body_params": mask_params(ev.body_params()) if ev.body else [],
-        "headers": headers, "status": ev.status, "bytes_out": ev.bytes_out,
+        "method": ev.method,
+        "path": redact_path_for_storage(ev.path, MAX_FIELD_STORE),
+        "host": ev.host,
+        "query_params": mask_params("query", ev.query_params()),
+        "body_params": mask_params("body", ev.body_params()) if ev.body else [],
+        "headers": headers,
+        "status": ev.status,
+        "bytes_out": ev.bytes_out,
         "body_bytes": len(ev.body),
     }
