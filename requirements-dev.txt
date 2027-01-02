@@ -1,5 +1,5 @@
 # Development & security-testing dependencies (keep out of production runtime images)
 pytest==9.2.0
 pip-audit>=2.7.0
-ruff>=0.8.0
+ruff>=0.17.8
 bandit>=1.7.10
