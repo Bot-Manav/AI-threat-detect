@@ -110,11 +110,20 @@ def test_detector_rules_only_gives_severity_and_explanation():
 
 
 def test_profiles_change_thresholds_not_signature_hits():
+    from pathlib import Path
     weak = ev("/x?q=select+name+from+products")        # a single weak rule (SQLI-009)
     bal = WebThreatDetector(profile="balanced").analyze_one(weak)
     sens = WebThreatDetector(profile="sensitive").analyze_one(weak)
-    assert sens.risk == bal.risk                       # same evidence
+    assert sens.sig_score == bal.sig_score             # same signature evidence
+    assert sens.hits == bal.hits
+    assert sens.ml_prob == bal.ml_prob                 # same raw ML probability
+    assert sens.risk >= bal.risk                       # lower sensitive threshold never reduces risk
     assert not bal.is_threat or sens.is_threat         # sensitive is never quieter than balanced
+    # In rules-only mode (no ML bundle), fused risk is strictly identical across profiles
+    no_bundle = Path("__missing_bundle__.joblib")
+    bal_r = WebThreatDetector(bundle_path=no_bundle, profile="balanced").analyze_one(weak)
+    sens_r = WebThreatDetector(bundle_path=no_bundle, profile="sensitive").analyze_one(weak)
+    assert sens_r.risk == bal_r.risk
 
 
 # ------------------------------------------------------------ log parsing ---
